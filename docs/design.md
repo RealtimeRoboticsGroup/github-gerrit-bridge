@@ -685,6 +685,15 @@ new patch set of a Gerrit-born change goes on top of its PR's head too:
   against its base is still exactly the patch set's own change.
 - **Same tree and parent** (say, a commit-message edit): nothing is pushed.
 
+The new parent's GitHub commit is the one on the parent PR's branch,
+even when that is made in the same push: a stack rebased in Gerrit at
+once, or a new change put on GitHub on top of a change with a new patch
+set. The commits are made bottom first, each on the one made below it.
+Merging in the parent's Gerrit commit instead (it was, until 2026-11-28)
+leaves the upper PR's branch not descending from the lower's: the two
+meet at two merge bases, and GitHub diffs the upper PR from the older
+one, showing everything merged since (team1868 #203 showed MuJoCo).
+
 The GitHub commits then differ from Gerrit's, as for GitHub-born changes,
 and `revisions.json` maps them. At submit the bridge swaps each PR's head
 for Gerrit's commit (§6.7), so GitHub can still show it merged.

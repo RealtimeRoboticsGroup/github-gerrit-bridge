@@ -2512,20 +2512,16 @@ func (c *Code) applyOne(ctx context.Context, s *Snapshot, a Action) error {
 			specs[c.GitHubURL] = append(specs[c.GitHubURL], spec...)
 			bySpec[changeOf[name]] = append(bySpec[changeOf[name]], spec...)
 		}
-		appended := map[string]string{}
+		appended, err := c.appendCommits(ctx, a.Appends)
+		if err != nil {
+			return err
+		}
 		urlOf := map[string]string{} // appended -> where to
 		for _, name := range sortedStringKeys(a.Appends) {
-			commit := a.Appends[name].Revision
-			if !a.Appends[name].Force {
-				var err error
-				if commit, err = c.appendCommit(ctx, a.Appends[name]); err != nil {
-					return err
-				}
-			}
+			commit := appended[name]
 			if err := guard(name, commit); err != nil {
 				return err
 			}
-			appended[name] = commit
 			url, branch := c.GitHubURL, name
 			if fork, b, ok := github.SplitHeadKey(name); ok {
 				url, branch = "https://github.com/"+fork+".git", b
@@ -2832,7 +2828,56 @@ func (c *Code) refusedPushes(ctx context.Context, s *Snapshot, p *Plan) (map[int
 				refused[n] = true
 			}
 		}
+		appended, err := c.appendCommits(ctx, a.Appends)
+		if err != nil {
+			return nil, err
+		}
 		for name, ap := range a.Appends {
+			if c.pushGuard(ctx, s.Branch, name, appended[name]) != nil {
+				refused[ap.Change] = true
+			}
+		}
+	}
+	return refused, nil
+}
+
+// appendCommits makes the commits appends push, by branch: each one's
+// own (appendCommit), or its Revision itself (Force). One whose parent
+// (Onto, or Merge: a rebase in Gerrit) is a patch set another append of
+// the same push puts on GitHub goes onto the commit made for that one, so
+// made after it: the parent's Gerrit commit is not on GitHub, nor in the
+// parent PR's history. A stack rebased in Gerrit at once (each change's
+// new parent the one below's new patch set) otherwise had each PR's
+// branch merge in the Gerrit commit of the change below, not descend from
+// that change's branch: two merge bases, and GitHub diffing the upper PR
+// from the older one, showing all merged since (team1868 #203).
+func (c *Code) appendCommits(ctx context.Context, appends map[string]Append) (map[string]string, error) {
+	made := map[string]string{}  // by branch
+	byRev := map[string]string{} // a patch set appended here -> its commit
+	revs := map[string]bool{}
+	for _, ap := range appends {
+		revs[ap.Revision] = true
+	}
+	for len(made) < len(appends) {
+		progress := false
+		for _, name := range sortedStringKeys(appends) {
+			ap := appends[name]
+			if _, done := made[name]; done {
+				continue
+			}
+			waits := func(parent string) bool {
+				_, have := byRev[parent]
+				return parent != "" && parent != ap.Revision && revs[parent] && !have
+			}
+			if waits(ap.Onto) || waits(ap.Merge) {
+				continue // its parent's commit first
+			}
+			if m, ok := byRev[ap.Onto]; ok {
+				ap.Onto = m
+			}
+			if m, ok := byRev[ap.Merge]; ok {
+				ap.Merge = m
+			}
 			commit := ap.Revision
 			if !ap.Force {
 				var err error
@@ -2840,12 +2885,14 @@ func (c *Code) refusedPushes(ctx context.Context, s *Snapshot, p *Plan) (map[int
 					return nil, err
 				}
 			}
-			if c.pushGuard(ctx, s.Branch, name, commit) != nil {
-				refused[ap.Change] = true
-			}
+			made[name], byRev[ap.Revision] = commit, commit
+			progress = true
+		}
+		if !progress {
+			return nil, fmt.Errorf("appends' parents form a cycle: %v", sortedStringKeys(appends))
 		}
 	}
-	return refused, nil
+	return made, nil
 }
 
 func (c *Code) appendCommit(ctx context.Context, a Append) (string, error) {

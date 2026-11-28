@@ -449,7 +449,8 @@ func MakePlan(s *Snapshot) *Plan {
 	// Desired branches and PR shape.
 	refs := map[string]string{}
 	appends := map[string]Append{}
-	finalBase := map[int]string{} // PR -> base after this plan
+	firstExports := map[string]int{} // Gerrit's commit pushed as is, by branch
+	finalBase := map[int]string{}    // PR -> base after this plan
 	// PRs with a push not yet imported, where GitHub owns the branches:
 	// their base and stack wait for it.
 	pendingPush := map[int]bool{}
@@ -484,7 +485,7 @@ func MakePlan(s *Snapshot) *Plan {
 			// The author's branch is gone (or not listed): nothing to add to.
 		case !onGitHub && ghParent == c.Parent:
 			// First export: Gerrit's commit itself.
-			refs[d.Head] = c.Revision
+			refs[d.Head], firstExports[d.Head] = c.Revision, n
 		case !onGitHub:
 			// First export onto a GitHub-born parent's GitHub commit.
 			appends[d.Head] = Append{Change: n, PatchSet: c.PatchSet, Revision: c.Revision, Onto: ghParent,
@@ -703,6 +704,31 @@ func MakePlan(s *Snapshot) *Plan {
 			continue // reopened on GitHub again: the next reconcile restores or closes it
 		}
 		p.Actions = append(p.Actions, Action{Kind: ClosePR, Change: n, PR: pr.Number, Comment: msg})
+	}
+
+	// A first export onto a patch set this push appends goes onto the
+	// commit made for that one (appendCommits), not on its Gerrit commit,
+	// which is not on GitHub: else its branch does not descend from the
+	// one below's, which GitHub then diffs it from an older merge base
+	// of (team1868 #203). Up a chain of them, each in turn.
+	for moved := true; moved; {
+		moved = false
+		appended := map[string]bool{}
+		for _, a := range appends {
+			appended[a.Revision] = true
+		}
+		for _, name := range sortedStringKeys(firstExports) {
+			n := firstExports[name]
+			c := mirrored[n]
+			if refs[name] != c.Revision || !appended[c.Parent] {
+				continue
+			}
+			delete(refs, name)
+			delete(firstExports, name)
+			appends[name] = Append{Change: n, PatchSet: c.PatchSet, Revision: c.Revision, Onto: c.Parent,
+				Lease: s.GitHubBranches[name], KeepMessage: true}
+			moved = true
+		}
 	}
 
 	// Branch pushes, leased on what we observed.
