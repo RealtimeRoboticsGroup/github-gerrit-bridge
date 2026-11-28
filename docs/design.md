@@ -122,17 +122,44 @@ checklist.
   a PR merged into another branch (a stacked PR into the one below, whose
   change then carries the code), the change is abandoned with that note
   (the owner's fallback).
-  A merged PR is never reopened or edited meanwhile, and `/submit`
-  refuses a PR not based on the target branch. A PR in a native stack
-  (the bridge's own, of a relation chain, or one made on GitHub) merges
-  only through GitHub's asynchronous merge (checked 2026-11-20: the other
-  endpoint answers 403), which `/submit` uses for it: based on the
-  branch, the stack's bottom merges alone, directly, with no rule
+  A merged PR is never reopened or edited meanwhile. A PR in a native
+  stack (the bridge's own, of a relation chain, or one made on GitHub)
+  merges only through GitHub's asynchronous merge (checked 2026-11-20:
+  the other endpoint answers 403), which `/submit` uses for it: based on
+  the branch, the stack's bottom merges alone, directly, with no rule
   bypassed. GitHub keeps a stack's merged PRs in it, at its bottom
   (checked 2026-11-28, team1868 #200): the PR above them, at position 2
   or more, is the bottom all the same. Merging a stack's top with
   GitHub's button merges the PRs below it too, each as its own commit on
   the branch, with its description (links block and all) as message.
+- **`/submit` up a stack.** On a PR above the bottom of its stack,
+  `/submit` merges the open PRs below it first, from the bottom up, one
+  at a time, each as a `/submit` of it alone would (squashed, its own
+  clean message, as the commenter), as a Gerrit submit takes the changes
+  below along. After each merge GitHub moves the next PR onto the branch
+  and rebases it, which the bridge imports as a pure rebase, and its
+  checks run again: the command stays unhandled and is run again every
+  30 seconds, merging the next once GitHub has it on the branch, at the
+  head that is its change's current patch set, with no check pending.
+  GitHub may drop the last open PR from the stack (seen 2026-11-27): a
+  `/submit` that has merged a PR below its own climbs on all the same
+  (held in memory for 7 days: after a restart it is refused, newer than
+  the comment, and is posted again). It waits at most an hour on any one
+  PR for GitHub (to list it merged, move it, work out whether it can
+  merge) or for the import of its rebase, then stops saying so; its
+  checks may run as long as they take.
+  Every layer, on every attempt, must be at the code the commenter saw:
+  the patch set it had on GitHub a minute before the comment, or later
+  ones Gerrit calls `TRIVIAL_REBASE` or `NO_CHANGE`. Anything else stops
+  it with a reply, before anything more merges: a new patch set in any
+  layer, a PR in the stack that is no change's, a PR below closed
+  unmerged, GitHub's rebase conflicting (rebase it in Gerrit), GitHub
+  refusing a merge (named), or 24 hours passing. Each merge needs what
+  GitHub requires of it (an approval, on team1868: a Gerrit +2 is one),
+  so a PR rebased under the top after the comment merges only if it
+  could have been merged on its own, as a Gerrit submit would take it
+  along. The PRs merged by then stay merged. One reply, and
+  one thumbs up, when it is done or stopped.
 - **Who reaches GitHub.** A pushed branch runs the repository's workflows
   with its secrets. A Gerrit-born change is mirrored only if everyone
   responsible for its current patch set (uploader, real uploader, and

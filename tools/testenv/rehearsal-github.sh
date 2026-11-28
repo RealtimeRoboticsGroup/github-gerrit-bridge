@@ -319,7 +319,7 @@ wait_for "Gerrit's main follows" followed main
 wait_for "change ${C6} is merged at the merge commit" merged_at "${C6}" "${M6}"
 
 # --- 7. A stack: the bridge stacks a PR based on another's branch ---
-step "7. A stack: /submit refuses the top, merges the bottom, then the top"
+step "7. A stack: /submit merges the bottom, then the top above it"
 S7a="Stack bottom ${RUN}"; S7b="Stack top ${RUN}"
 gh_pr "${BRT_CLONE}" brt "gh-${RUN}-7a" main "stack-a-${RUN}.txt" "${S7a}"
 (cd "${BRT_CLONE}" && git checkout -q -B "gh-${RUN}-7b" && echo top > "stack-b-${RUN}.txt" && git add . &&
@@ -335,9 +335,8 @@ both_built() { check_run "$(pr "${N7a}" .head.sha)" build success && check_run "
 wait_for "both build" both_built
 read_it
 for n in "${N7a}" "${N7b}"; do me api "repos/${R}/pulls/${n}/reviews" -f event=APPROVE -f body="Rehearsal ${RUN}: LGTM" --silent; done
-me api "repos/${R}/issues/${N7b}/comments" -f body="/submit" --silent
 said() { me api "repos/${R}/issues/$1/comments" --jq '.[].body' | grep -q "$2"; }
-wait_for "/submit on the top is refused (merge the PRs below it first)" said "${N7b}" "Merge the PRs below it first"
+OLD7b=$(pr "${N7b}" .head.sha)
 me api "repos/${R}/issues/${N7a}/comments" -f body="/submit" --silent
 merged7a() { [[ "$(pr "${N7a}" .merged)" == true ]]; }
 wait_for "/submit merges the bottom, PR #${N7a} (GitHub's asynchronous merge)" merged7a
@@ -346,6 +345,13 @@ wait_for "change ${C7a} is merged" merged_at "${C7a}" "${M7a}"
 check "the top, PR #${N7b}, is still open (only the bottom merged)" test "$(pr "${N7b}" .state)" == open
 on_main() { [[ "$(pr "${N7b}" .base.ref)" == main ]]; }
 wait_for "the top is now based on main" on_main
+# GitHub keeps the merged bottom in the stack, below the top (team1868
+# #200): the top is the bottom now all the same.
+check "GitHub lists the top second in its stack" test "$(pr "${N7b}" .stack.position)" == 2
+# GitHub rebases it onto the bottom's squash; its API can show the old
+# head for 20 minutes after (seen 2026-11-28).
+built7b() { local h; h=$(pr "${N7b}" .head.sha); [[ "${h}" != "${OLD7b}" ]] && check_run "${h}" build success; }
+TIMEOUT=2400 wait_for "GitHub rebases the top, and it builds again" built7b
 read_it
 me api "repos/${R}/issues/${N7b}/comments" -f body="/submit" --silent
 merged7b() { [[ "$(pr "${N7b}" .merged)" == true ]]; }
@@ -353,6 +359,49 @@ wait_for "/submit merges the top, PR #${N7b}" merged7b
 M7b=$(pr "${N7b}" .merge_commit_sha)
 wait_for "Gerrit's main follows" followed main
 wait_for "change ${C7b} is merged" merged_at "${C7b}" "${M7b}"
+
+# --- 7b. /submit on the top of a stack merges the ones below it first ---
+step "7b. A Gerrit stack of three, merged from the top with one /submit"
+F7="climb-${RUN}.txt"
+(cd "${ME_CLONE}" && git fetch -q github && git checkout -q -B "climb-${RUN}" github/main &&
+  for l in A B C; do printf 'line %s %s\n' "$l" "${RUN}" >> "$F7"; git add "$F7";
+    git commit -qs -m "Climb ${l} ${RUN}"; done &&
+  git push -q gerrit "HEAD:refs/for/main" 2>/dev/null)
+mirrored7() { [[ -n "$(pr_for "Climb $1 ${RUN}")" ]]; }
+for l in A B C; do wait_for "change ${l} becomes a PR" mirrored7 $l; done
+N7A=$(pr_for "Climb A ${RUN}"); N7B=$(pr_for "Climb B ${RUN}"); N7C=$(pr_for "Climb C ${RUN}")
+stacked3() { [[ "$(pr "${N7C}" .stack.size)" == 3 ]]; }
+wait_for "the bridge stacks them" stacked3
+built3() { for n in "${N7A}" "${N7B}" "${N7C}"; do check_run "$(pr "$n" .head.sha)" build success || return 1; done; }
+wait_for "all three build" built3
+# GitHub merges a stacked PR only with an approval (no owner bypass).
+for n in "${N7A}" "${N7B}" "${N7C}"; do brt api "repos/${R}/pulls/${n}/reviews" -f event=APPROVE -f body="Rehearsal ${RUN}: LGTM" --silent; done
+read_it
+SUB7=$(me api "repos/${R}/issues/${N7C}/comments" -f body="/submit" --jq .id)
+merged_all() { for n in "${N7A}" "${N7B}" "${N7C}"; do [[ "$(pr "$n" .merged)" == true ]] || return 1; done; }
+TIMEOUT=1200 wait_for "/submit on the top, PR #${N7C}, merges all three" merged_all
+wait_for "one reply, after the PRs below it" said "${N7C}" "after the PRs below it"
+thumbs7() { me api "repos/${R}/issues/comments/${SUB7}/reactions" --jq '.[] | select(.content == "+1") | .user.login' | grep -cx realtimeroboticsbot | grep -qx 1; }
+check "and one thumbs up" thumbs7
+in_order() {
+  local a b c
+  a=$(pr "${N7A}" .merged_at); b=$(pr "${N7B}" .merged_at); c=$(pr "${N7C}" .merged_at)
+  [[ "$a" < "$b" && "$b" < "$c" ]]
+}
+check "bottom first, one at a time" in_order
+clean_msg() {
+  local m; m=$(me api "repos/${R}/commits/$(pr "$1" .merge_commit_sha)" --jq .commit.message)
+  [[ "${m}" != *"bridge:links"* ]] &&
+    [[ "$(printf '%s\n' "${m}" | tail -n 2 | head -n 1)" == "Change-Id: "* ]] &&
+    [[ "$(printf '%s\n' "${m}" | tail -n 1)" == "Signed-off-by: "* ]]
+}
+for n in "${N7A}" "${N7B}" "${N7C}"; do check "#${n}'s squash ends with its Change-Id and sign-off" clean_msg "$n"; done
+check "each as AustinSchuh" test "$(for n in "${N7A}" "${N7B}" "${N7C}"; do pr "$n" .merged_by.login; done | sort -u)" == AustinSchuh
+wait_for "Gerrit's main follows" followed main
+for l in A B C; do
+  C7l=$(change "Climb ${l} ${RUN}")
+  wait_for "change ${C7l} is merged" status_of "${C7l}" MERGED
+done
 
 # --- 8. CI failing, closing and reopening ---
 step "8. A PR whose build fails; closed and reopened"

@@ -23,6 +23,8 @@ type fakeSubmitter struct {
 	uploaded time.Time
 	// message is its commit message.
 	message string
+	// patchSets is each change's patch sets (PatchSets).
+	patchSets map[int][]PatchSet
 }
 
 func (f *fakeSubmitter) Current(context.Context, int) (string, time.Time, string, error) {
@@ -30,6 +32,10 @@ func (f *fakeSubmitter) Current(context.Context, int) (string, time.Time, string
 		return "sha2", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), f.message, nil
 	}
 	return f.rev, f.uploaded, f.message, nil
+}
+
+func (f *fakeSubmitter) PatchSets(_ context.Context, n int) ([]PatchSet, error) {
+	return f.patchSets[n], nil
 }
 
 func (f *fakeSubmitter) CanSubmitAs(_ context.Context, user string, change int, rev string) (bool, string, error) {
@@ -550,7 +556,8 @@ func TestSubmitMergesAStacksBottom(t *testing.T) {
 }
 
 // A stacked PR other than the bottom, even based on the branch (GitHub
-// mid-retarget), would merge the PRs below it too: refused.
+// mid-retarget), would merge the PRs below it too: they are merged first
+// (climb), and only if they are changes' PRs.
 func TestSubmitMergesOnlyAStacksBottom(t *testing.T) {
 	c, h, _, m := mergeCommands(t, "gerrit")
 	h.stack = &github.PRStack{ID: 1, Number: 2, Position: 2, Size: 2}
@@ -559,7 +566,7 @@ func TestSubmitMergesOnlyAStacksBottom(t *testing.T) {
 	if err := c.Run(context.Background(), 5); err != nil {
 		t.Fatal(err)
 	}
-	if last := h.ics[len(h.ics)-1].Body; len(m.calls) != 0 || !strings.Contains(last, "not the bottom of its stack") {
+	if last := h.ics[len(h.ics)-1].Body; len(m.calls) != 0 || !strings.Contains(last, "#9, below it, is not a Gerrit change's PR") {
 		t.Errorf("merges %v, reply %q", m.calls, last)
 	}
 }
@@ -568,15 +575,14 @@ func TestSubmitMergesOnlyAStacksBottom(t *testing.T) {
 // position 2 and moved onto the branch, is the bottom now, and /submit
 // merges it (team1868 #200, 2026-11-28: refused as "not the bottom").
 func TestSubmitMergesTheBottomAboveAMergedOne(t *testing.T) {
-	c, h, _, m := mergeCommands(t, "gerrit")
+	c, h, _, m := climbEnv(t)
 	merged := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	h.stack = &github.PRStack{ID: 1, Number: 2, Position: 2, Size: 2}
-	h.stackPRs = []github.StackPR{{Number: 9, State: "closed", MergedAt: &merged}, {Number: 1, State: "open"}}
-	h.ics = append(h.ics, github.IssueComment{ID: 1, Body: "/submit", User: github.User{Login: "AustinSchuh", ID: 3}})
+	h.stackPRs[0].MergedAt, h.stackPRs[0].State = &merged, "closed"
+	h.base = "main"
 	if err := c.Run(context.Background(), 5); err != nil {
 		t.Fatal(err)
 	}
-	if last := h.ics[len(h.ics)-1].Body; len(m.calls) != 1 || !m.calls[0].Stacked || !strings.Contains(last, "merged on GitHub as you") {
+	if last := h.ics[len(h.ics)-1].Body; len(m.calls) != 1 || !m.calls[0].Stacked || m.calls[0].SHA != "sha2" || !strings.Contains(last, "merged on GitHub as you") {
 		t.Errorf("merges %+v, reply %q", m.calls, last)
 	}
 }

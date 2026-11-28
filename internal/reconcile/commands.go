@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AustinSchuh/github-gerrit-bridge/internal/gerrit"
@@ -25,6 +26,18 @@ type Submitter interface {
 	CanSubmitAs(ctx context.Context, user string, change int, rev string) (bool, string, error)
 	// SubmitAs submits revision rev, which must still be current.
 	SubmitAs(ctx context.Context, user string, change int, rev string) error
+	// PatchSets is change's patch sets.
+	PatchSets(ctx context.Context, change int) ([]PatchSet, error)
+}
+
+// PatchSet is one of a change's patch sets: its number, commit, kind
+// (how it differs from the one before: REWORK, TRIVIAL_REBASE, ...) and
+// commit message.
+type PatchSet struct {
+	Number  int
+	Rev     string
+	Kind    string
+	Message string
 }
 
 // RunAsSubmitter submits with X-Gerrit-RunAs, so the user's own
@@ -47,6 +60,20 @@ func (r RunAsSubmitter) Current(ctx context.Context, change int) (string, time.T
 		return "", time.Time{}, "", fmt.Errorf("change %d: patch set time %q: %w", change, rev.Created, err)
 	}
 	return ci.CurrentRevision, t, rev.Commit.Message, nil
+}
+
+// PatchSets implements Submitter.
+func (r RunAsSubmitter) PatchSets(ctx context.Context, change int) ([]PatchSet, error) {
+	ci, err := r.Gerrit.GetChange(ctx, change, "ALL_REVISIONS", "ALL_COMMITS")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PatchSet, 0, len(ci.Revisions))
+	for rev, ri := range ci.Revisions {
+		out = append(out, PatchSet{Number: ri.Number, Rev: rev, Kind: ri.Kind, Message: ri.Commit.Message})
+	}
+	slices.SortFunc(out, func(a, b PatchSet) int { return a.Number - b.Number })
+	return out, nil
 }
 
 // CanSubmitAs implements Submitter.
@@ -93,6 +120,8 @@ type CommandsGitHub interface {
 	ReactToIssueComment(ctx context.Context, id int64, content string) error
 	GetPull(ctx context.Context, n int) (*github.PullRequest, error)
 	GetStack(ctx context.Context, n int) (*github.Stack, error)
+	CheckRuns(ctx context.Context, sha string) ([]github.CheckRun, error)
+	Statuses(ctx context.Context, sha string) ([]github.Status, error)
 	Pushes(ctx context.Context, repo, ref string) ([]github.Push, error)
 }
 
@@ -133,6 +162,60 @@ type Commands struct {
 	Logger  *slog.Logger
 	// Now is the clock (time.Now if nil).
 	Now func() time.Time
+
+	// memos is what the bridge remembers of the commands it has run, by
+	// comment: a /submit climbing a stack is run again and again.
+	mu    sync.Mutex
+	memos map[int64]*memo
+}
+
+// memo is what the bridge remembers of a command it has run (in memory
+// only: a restart forgets it).
+type memo struct {
+	at      time.Time // the command's comment's
+	reacted bool      // given a thumbs up
+	// climbing is set once a /submit has merged a PR below its own: it
+	// climbs on, if GitHub drops its PR from the stack meanwhile.
+	climbing bool
+	climbed  map[int]bool      // the PRs it merged climbing (climb)
+	waiting  map[int]time.Time // since when it waits for GitHub on each
+}
+
+// memoAge is how long a command is remembered: far longer than one runs
+// (maxCommandAge), and the server sees few.
+const memoAge = 7 * 24 * time.Hour
+
+// withMemo runs f on comment ic's memo, under c.mu, forgetting commands
+// older than memoAge.
+func (c *Commands) withMemo(ic github.IssueComment, f func(m *memo)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.memos == nil {
+		c.memos = map[int64]*memo{}
+	}
+	for id, m := range c.memos {
+		if c.now().Sub(m.at) > memoAge {
+			delete(c.memos, id)
+		}
+	}
+	m := c.memos[ic.ID]
+	if m == nil {
+		m = &memo{at: ic.CreatedAt, climbed: map[int]bool{}, waiting: map[int]time.Time{}}
+		c.memos[ic.ID] = m
+	}
+	f(m)
+}
+
+// react thumbs up command ic, once.
+func (c *Commands) react(ctx context.Context, n, pr int, ic github.IssueComment) {
+	done := false
+	c.withMemo(ic, func(m *memo) { done, m.reacted = m.reacted, true })
+	if done {
+		return
+	}
+	if err := c.GitHub.ReactToIssueComment(ctx, ic.ID, "+1"); err != nil {
+		c.Logger.Warn("reacting to /submit", "change", n, "pr", pr, "comment", ic.ID, "err", err)
+	}
 }
 
 // maxCommandAge is how old a command may be and still run.
@@ -226,9 +309,7 @@ func (c *Commands) run(ctx context.Context, n int, alone bool, read *prRead) err
 		// A thumbs up says it is being run: a merge or submit can take a
 		// while before the reply. Only for a command that will be
 		// answered (not past its author's budget), and never in its way.
-		if err := c.GitHub.ReactToIssueComment(ctx, ic.ID, "+1"); err != nil {
-			c.Logger.Warn("reacting to /submit", "change", n, "pr", pr, "comment", ic.ID, "err", err)
-		}
+		c.react(ctx, n, pr, ic)
 		reply := ""
 		if editedByOther(edits, ic.ID, ic.User.Login) {
 			// Anyone with write access can edit anyone's comment.
@@ -249,6 +330,8 @@ func (c *Commands) run(ctx context.Context, n int, alone bool, read *prRead) err
 				// "not linked", and the command was spent), with no
 				// reply spent either (sixteenth review: twenty tries
 				// used up the author's replies, and it was dropped).
+				// Or a /submit climbing its stack waits (errLater) for
+				// the next PR up, and is run again then.
 				c.Replies.Refund(ctx, int(ic.User.ID))
 				return err
 			}
@@ -405,6 +488,14 @@ const maxListedCommits = 250
 // would bring every commit of it, Change-Id footers that close other
 // changes included. Gerrit-born PRs' history is the patch sets'.
 func (c *Commands) merge(ctx context.Context, n int, ic github.IssueComment, heads []state.Head, pr *github.PullRequest) (string, error) {
+	climbing := false
+	c.withMemo(ic, func(m *memo) { climbing = m.climbing })
+	if pr != nil && (climbing || pr.Stack != nil && pr.Stack.Position > 1) {
+		// Above the bottom of a native stack (or above the merged PRs
+		// GitHub keeps there): the PRs below it are merged first, one at
+		// a time, as a Gerrit submit takes the changes below along.
+		return c.climb(ctx, n, ic, pr)
+	}
 	_, message, sha, st, reply := c.seen(ctx, n, ic, heads)
 	if reply != "" {
 		return reply, nil
@@ -413,20 +504,25 @@ func (c *Commands) merge(ctx context.Context, n int, ic github.IssueComment, hea
 		c.Logger.Warn("/submit: PR or Change-Id unknown", "change", n, "pr", st.State.PR)
 		return fmt.Sprintf("@%s: `/submit` was not run: the bridge could not tell which PR or change this is (see its log). Use the merge button.", ic.User.Login), nil
 	}
-	// GitHub keeps a stack's merged PRs in it, at its bottom: the open
-	// PR above them is the bottom (team1868 #200).
-	bottom, err := github.StackBottom(ctx, c.GitHub.GetStack, pr)
-	if err != nil {
-		return "", err
-	}
-	if pr.Base.Ref != st.State.Branch || !bottom {
+	if pr.Base.Ref != st.State.Branch {
 		// A stacked PR would merge into the one below it, not the
-		// branch, or (merged as a stack) take the PRs below it along:
-		// only a stack's bottom, on the branch, merges alone.
-		return fmt.Sprintf("@%s: `/submit` was not run: this PR is based on `%s`, not `%s`, or is not the bottom of its stack. Merge the PRs below it first.",
+		// branch: only a stack's bottom, on the branch, merges alone.
+		return fmt.Sprintf("@%s: `/submit` was not run: this PR is based on `%s`, not `%s`. Merge the PRs below it first.",
 			ic.User.Login, forGitHub(pr.Base.Ref), st.State.Branch), nil
 	}
-	method := "squash"
+	merged, method, fail, err := c.mergeLayer(ctx, n, ic, st, pr, sha, message, "this PR")
+	if err != nil || fail != "" {
+		return fail, err
+	}
+	return fmt.Sprintf("@%s: merged on GitHub as you (%s), as %s. Gerrit shows change %d merged once it has the commit.", ic.User.Login, map[string]string{"squash": "squashed", "merge": "with a merge commit"}[method], merged, n), nil
+}
+
+// mergeLayer merges PR pr, change n's (state st), at head sha as ic's
+// author, with message the change's commit message: the commit it made
+// and how, or fail, the reply saying why not (which is how it names the
+// PR). An error is for a command not handled yet (who asked is unknown).
+func (c *Commands) mergeLayer(ctx context.Context, n int, ic github.IssueComment, st *state.Change, pr *github.PullRequest, sha, message, which string) (merged, method, fail string, err error) {
+	method = "squash"
 	if st.State.Origin == "github" {
 		// GitHub lists at most 250 of a PR's commits: one with more is
 		// never vetted whole, and squashed (thirteenth review).
@@ -436,7 +532,7 @@ func (c *Commands) merge(ctx context.Context, n int, ic github.IssueComment, hea
 		}
 		if err != nil {
 			c.Logger.Warn("/submit: listing the PR's commits", "change", n, "pr", pr.Number, "err", err)
-			return fmt.Sprintf("@%s: `/submit` was not run: the bridge could not read this PR's commits (see its log). Post it again, or use the merge button.", ic.User.Login), nil
+			return "", "", fmt.Sprintf("@%s: `/submit` was not run: the bridge could not read %s's commits (see its log). Post it again, or use the merge button.", ic.User.Login, which), nil
 		}
 		if has {
 			method = "merge"
@@ -460,7 +556,7 @@ func (c *Commands) merge(ctx context.Context, n int, ic github.IssueComment, hea
 		Message: msg + strings.Join(trailers, "\n"), Stacked: pr.Stack != nil, Base: st.State.Branch}
 	merged, linked, err := c.Merger.Merge(ctx, ic.User, pr.Number, sha, in)
 	if isIdentityUnknown(err) {
-		return "", err
+		return "", "", "", err
 	}
 	switch {
 	case !linked && err == nil:
@@ -468,10 +564,10 @@ func (c *Commands) merge(ctx context.Context, n int, ic github.IssueComment, hea
 		if c.LinkURL != "" {
 			link = "link it at " + c.LinkURL
 		}
-		return fmt.Sprintf("@%s: `/submit` merges on GitHub as you, with your linked GitHub account, and yours is not linked: %s, or use the merge button.", ic.User.Login, link), nil
+		return "", "", fmt.Sprintf("@%s: `/submit` merges on GitHub as you, with your linked GitHub account, and yours is not linked: %s, or use the merge button.", ic.User.Login, link), nil
 	case err == nil:
 		c.Logger.Info("merged on GitHub for /submit", "change", n, "pr", pr.Number, "by", ic.User.Login, "method", method, "commit", merged)
-		return fmt.Sprintf("@%s: merged on GitHub as you (%s), as %s. Gerrit shows change %d merged once it has the commit.", ic.User.Login, map[string]string{"squash": "squashed", "merge": "with a merge commit"}[method], merged, n), nil
+		return merged, method, "", nil
 	}
 	c.Logger.Warn("merge on GitHub for /submit failed", "change", n, "pr", pr.Number, "by", ic.User.Login, "err", err)
 	// GitHub's own refusals are for the user (not mergeable, a newer
@@ -481,5 +577,5 @@ func (c *Commands) merge(ctx context.Context, n int, ic github.IssueComment, hea
 	if errors.As(err, &ae) && ae.Status < 500 && ae.Message != "" {
 		why = ae.Message
 	}
-	return fmt.Sprintf("@%s: GitHub did not merge this PR:\n\n> %s", ic.User.Login, strings.ReplaceAll(forGitHub(why), "\n", "\n> ")), nil
+	return "", "", fmt.Sprintf("@%s: GitHub did not merge %s:\n\n> %s", ic.User.Login, which, strings.ReplaceAll(forGitHub(why), "\n", "\n> ")), nil
 }

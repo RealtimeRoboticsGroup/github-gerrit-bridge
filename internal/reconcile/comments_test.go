@@ -425,9 +425,15 @@ type fakeGitHub struct {
 	stack             *github.PRStack // the PR's native stack, if any
 	// stackPRs is that stack's PRs, bottom first (GetStack).
 	stackPRs []github.StackPR
-	merged   bool // the PR is merged (and closed)
-	closed   bool // the PR is closed, unmerged
-	commits  int  // the PR's commit count (GetPull)
+	// checkRuns are the check runs by commit (CheckRuns).
+	checkRuns map[string][]github.CheckRun
+	// mergeable is the PR's mergeable_state ("clean" if unset); pulls
+	// are other PRs, by number (GetPull).
+	mergeable string
+	pulls     map[int]*github.PullRequest
+	merged    bool // the PR is merged (and closed)
+	closed    bool // the PR is closed, unmerged
+	commits   int  // the PR's commit count (GetPull)
 	// refuse makes CreateIssueComment refuse (422) bodies containing it.
 	refuse string
 	// pushes is the activity log of the PR's branch, newest first.
@@ -720,7 +726,11 @@ func (f *fakeGitHub) ReviewEdits(context.Context, int) (map[int64]string, error)
 func (f *fakeGitHub) GetPull(_ context.Context, n int) (*github.PullRequest, error) {
 	fakeReads.Lock()
 	defer fakeReads.Unlock()
-	pr := &github.PullRequest{Number: n, HTMLURL: "https://github.com/o/r/pull/1", Head: github.Ref{Ref: "topic", SHA: cmp.Or(f.head, "sha2")},
+	if p := f.pulls[n]; p != nil {
+		c := *p
+		return &c, nil
+	}
+	pr := &github.PullRequest{Number: n, HTMLURL: "https://github.com/o/r/pull/1", Head: github.Ref{Ref: "topic", SHA: cmp.Or(f.head, "sha2")}, MergeableState: cmp.Or(f.mergeable, "clean"),
 		Title: f.title, Body: f.body, Base: github.Ref{Ref: cmp.Or(f.base, "main")}, Stack: f.stack, Merged: f.merged, Commits: f.commits,
 		User: f.author, RequestedReviewers: slices.Clone(f.requested), State: "open", Draft: f.draft, CreatedAt: f.createdAt}
 	if f.merged || f.closed {
@@ -864,6 +874,12 @@ func (f *fakeGitHub) GetStack(_ context.Context, n int) (*github.Stack, error) {
 	}
 	return &github.Stack{Number: n, PullRequests: f.stackPRs}, nil
 }
+
+func (f *fakeGitHub) CheckRuns(_ context.Context, sha string) ([]github.CheckRun, error) {
+	return f.checkRuns[sha], nil
+}
+
+func (f *fakeGitHub) Statuses(context.Context, string) ([]github.Status, error) { return nil, nil }
 
 func (f *fakeGitHub) ReactToIssueComment(_ context.Context, id int64, content string) error {
 	if f.reactions == nil {
