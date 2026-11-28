@@ -92,6 +92,7 @@ type CommandsGitHub interface {
 	CreateIssueComment(ctx context.Context, n int, body string) (*github.IssueComment, error)
 	ReactToIssueComment(ctx context.Context, id int64, content string) error
 	GetPull(ctx context.Context, n int) (*github.PullRequest, error)
+	GetStack(ctx context.Context, n int) (*github.Stack, error)
 	Pushes(ctx context.Context, repo, ref string) ([]github.Push, error)
 }
 
@@ -412,7 +413,13 @@ func (c *Commands) merge(ctx context.Context, n int, ic github.IssueComment, hea
 		c.Logger.Warn("/submit: PR or Change-Id unknown", "change", n, "pr", st.State.PR)
 		return fmt.Sprintf("@%s: `/submit` was not run: the bridge could not tell which PR or change this is (see its log). Use the merge button.", ic.User.Login), nil
 	}
-	if pr.Base.Ref != st.State.Branch || (pr.Stack != nil && pr.Stack.Position != 1) {
+	// GitHub keeps a stack's merged PRs in it, at its bottom: the open
+	// PR above them is the bottom (team1868 #200).
+	bottom, err := github.StackBottom(ctx, c.GitHub.GetStack, pr)
+	if err != nil {
+		return "", err
+	}
+	if pr.Base.Ref != st.State.Branch || !bottom {
 		// A stacked PR would merge into the one below it, not the
 		// branch, or (merged as a stack) take the PRs below it along:
 		// only a stack's bottom, on the branch, merges alone.

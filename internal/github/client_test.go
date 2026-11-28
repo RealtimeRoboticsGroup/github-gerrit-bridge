@@ -1001,11 +1001,16 @@ func TestMergePullStackedChanged(t *testing.T) {
 	for _, pr := range []string{
 		`{"head":{"sha":"new"},"base":{"ref":"main"},"stack":{"position":1}}`,
 		`{"head":{"sha":"abc"},"base":{"ref":"other"},"stack":{"position":1}}`,
-		`{"head":{"sha":"abc"},"base":{"ref":"main"},"stack":{"position":2}}`,
+		`{"head":{"sha":"abc"},"base":{"ref":"main"},"stack":{"number":3,"position":2}}`,
 	} {
 		c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7" {
 				io.WriteString(w, pr)
+				return
+			}
+			if r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/stacks/3" {
+				// The PR below it is open: it is not the bottom.
+				io.WriteString(w, `{"number":3,"pull_requests":[{"number":6,"state":"open"},{"number":7,"state":"open"}]}`)
 				return
 			}
 			t.Errorf("%s: asked %s %s", pr, r.Method, r.URL)
@@ -1026,6 +1031,29 @@ func TestMergePullStackedChanged(t *testing.T) {
 	})
 	if _, err := c.MergePull(context.Background(), 7, MergeInput{SHA: "abc", Method: "squash", Stacked: true}); err == nil {
 		t.Error("merged with no base to check")
+	}
+}
+
+// GitHub keeps a stack's merged PRs at its bottom: the PR above them, at
+// position 2, is the bottom now, and merges (team1868 #200).
+func TestMergePullStackedAboveAMergedBottom(t *testing.T) {
+	merged := false
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/pulls/7":
+			io.WriteString(w, `{"number":7,"head":{"sha":"abc"},"base":{"ref":"main"},"stack":{"number":3,"position":2,"size":3}}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/o/r/stacks/3":
+			io.WriteString(w, `{"number":3,"pull_requests":[{"number":6,"state":"closed","merged_at":"2026-11-28T02:46:42Z"},{"number":7,"state":"open"},{"number":8,"state":"open"}]}`)
+		case r.Method == http.MethodPut && r.URL.Path == "/repos/o/r/pulls/7/merge-async":
+			merged = true
+			io.WriteString(w, `{"status":"merged","details":{"sha":"def"}}`)
+		default:
+			t.Errorf("asked %s %s", r.Method, r.URL)
+		}
+	})
+	sha, err := c.MergePull(context.Background(), 7, MergeInput{SHA: "abc", Method: "squash", Stacked: true, Base: "main"})
+	if !merged || sha != "def" || err != nil {
+		t.Errorf("merged %v: %q %v", merged, sha, err)
 	}
 }
 

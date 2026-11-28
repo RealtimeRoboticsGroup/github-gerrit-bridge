@@ -172,7 +172,11 @@ func (c *Client) mergeAsync(ctx context.Context, n int, m MergeInput) (string, e
 	if err != nil {
 		return "", err
 	}
-	if pr.Head.SHA != m.SHA || m.Base == "" || pr.Base.Ref != m.Base || (pr.Stack != nil && pr.Stack.Position != 1) {
+	bottom, err := StackBottom(ctx, c.GetStack, pr)
+	if err != nil {
+		return "", err
+	}
+	if pr.Head.SHA != m.SHA || m.Base == "" || pr.Base.Ref != m.Base || !bottom {
 		return "", &APIError{Method: http.MethodGet, Path: c.RepoPath("pulls/" + strconv.Itoa(n)), Status: http.StatusConflict,
 			Message: "The PR or its stack changed (it must be the bottom of its stack, on " + m.Base + ", at the head you saw): look again, then post /submit again."}
 	}

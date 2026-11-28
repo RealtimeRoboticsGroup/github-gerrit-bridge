@@ -554,12 +554,30 @@ func TestSubmitMergesAStacksBottom(t *testing.T) {
 func TestSubmitMergesOnlyAStacksBottom(t *testing.T) {
 	c, h, _, m := mergeCommands(t, "gerrit")
 	h.stack = &github.PRStack{ID: 1, Number: 2, Position: 2, Size: 2}
+	h.stackPRs = []github.StackPR{{Number: 9, State: "open"}, {Number: 1, State: "open"}}
 	h.ics = append(h.ics, github.IssueComment{ID: 1, Body: "/submit", User: github.User{Login: "AustinSchuh", ID: 3}})
 	if err := c.Run(context.Background(), 5); err != nil {
 		t.Fatal(err)
 	}
 	if last := h.ics[len(h.ics)-1].Body; len(m.calls) != 0 || !strings.Contains(last, "not the bottom of its stack") {
 		t.Errorf("merges %v, reply %q", m.calls, last)
+	}
+}
+
+// GitHub keeps a stack's merged bottom in it: the PR above it, at
+// position 2 and moved onto the branch, is the bottom now, and /submit
+// merges it (team1868 #200, 2026-11-28: refused as "not the bottom").
+func TestSubmitMergesTheBottomAboveAMergedOne(t *testing.T) {
+	c, h, _, m := mergeCommands(t, "gerrit")
+	merged := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	h.stack = &github.PRStack{ID: 1, Number: 2, Position: 2, Size: 2}
+	h.stackPRs = []github.StackPR{{Number: 9, State: "closed", MergedAt: &merged}, {Number: 1, State: "open"}}
+	h.ics = append(h.ics, github.IssueComment{ID: 1, Body: "/submit", User: github.User{Login: "AustinSchuh", ID: 3}})
+	if err := c.Run(context.Background(), 5); err != nil {
+		t.Fatal(err)
+	}
+	if last := h.ics[len(h.ics)-1].Body; len(m.calls) != 1 || !m.calls[0].Stacked || !strings.Contains(last, "merged on GitHub as you") {
+		t.Errorf("merges %+v, reply %q", m.calls, last)
 	}
 }
 

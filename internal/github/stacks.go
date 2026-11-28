@@ -40,6 +40,34 @@ func (s *Stack) Numbers() []int {
 	return n
 }
 
+// LowestOpen reports whether PR n is the lowest of the stack's that is
+// not merged: GitHub keeps a stack's merged PRs in it, at its bottom, so
+// the PR above them is the one that merges next, on the stack's base.
+func (s *Stack) LowestOpen(n int) bool {
+	for _, p := range s.PullRequests {
+		if p.Number == n {
+			return true
+		}
+		if p.MergedAt == nil {
+			return false
+		}
+	}
+	return false
+}
+
+// StackBottom reports whether pr is the bottom of its native stack, the
+// merged PRs below it aside (LowestOpen), or in none.
+func StackBottom(ctx context.Context, get func(context.Context, int) (*Stack, error), pr *PullRequest) (bool, error) {
+	if pr.Stack == nil || pr.Stack.Position == 1 {
+		return true, nil
+	}
+	s, err := get(ctx, pr.Stack.Number)
+	if err != nil {
+		return false, err
+	}
+	return s.LowestOpen(pr.Number), nil
+}
+
 // ListStacks lists the repository's stacks.
 func (c *Client) ListStacks(ctx context.Context) ([]Stack, error) {
 	return list[Stack](ctx, c, c.RepoPath("stacks"))

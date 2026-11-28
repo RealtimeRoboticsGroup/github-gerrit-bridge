@@ -423,9 +423,11 @@ type fakeGitHub struct {
 	// title, body and base are the PR's (GetPull; base "main" if unset).
 	title, body, base string
 	stack             *github.PRStack // the PR's native stack, if any
-	merged            bool            // the PR is merged (and closed)
-	closed            bool            // the PR is closed, unmerged
-	commits           int             // the PR's commit count (GetPull)
+	// stackPRs is that stack's PRs, bottom first (GetStack).
+	stackPRs []github.StackPR
+	merged   bool // the PR is merged (and closed)
+	closed   bool // the PR is closed, unmerged
+	commits  int  // the PR's commit count (GetPull)
 	// refuse makes CreateIssueComment refuse (422) bodies containing it.
 	refuse string
 	// pushes is the activity log of the PR's branch, newest first.
@@ -854,6 +856,13 @@ func (f *fakeGitHub) CreateIssueComment(_ context.Context, _ int, body string) (
 	c := github.IssueComment{ID: f.id(), Body: body, User: f.who()}
 	f.ics = append(f.ics, c)
 	return &c, nil
+}
+
+func (f *fakeGitHub) GetStack(_ context.Context, n int) (*github.Stack, error) {
+	if f.stack == nil || f.stack.Number != n {
+		return nil, &github.APIError{Status: 404}
+	}
+	return &github.Stack{Number: n, PullRequests: f.stackPRs}, nil
 }
 
 func (f *fakeGitHub) ReactToIssueComment(_ context.Context, id int64, content string) error {
