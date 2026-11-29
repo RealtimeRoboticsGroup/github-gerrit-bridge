@@ -237,7 +237,9 @@ Behaviour that changes, on purpose:
   account it pushes with) gets nothing.
 - **A PR GitHub shows merged by the bridge's own push** into a bridge
   branch (a chain reordered) says so once, on the PR and on the change,
-  while the change is still open in Gerrit.
+  while the change is still open in Gerrit, and the change gets a new PR
+  (nothing can reopen a merged one), so it and the PRs above it can reach
+  the branch again.
 - **A Gerrit reply posted on someone's behalf** (another account's
   Run-As, or a vote with Label-As): its message, its comments and any
   thread it resolves are posted on GitHub as the bridge, naming both

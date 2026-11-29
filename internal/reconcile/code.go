@@ -1805,27 +1805,37 @@ func (c *Code) mergedOnGitHub(ctx context.Context, s *Snapshot, n int, ch *Gerri
 		// reordered: a lower branch now holds an upper PR's head), not a
 		// merge anyone made: nothing to close (thirteenth review). Said
 		// once, on the PR and in Gerrit, and logged once (fourteenth
-		// review: silent, with a warning every reconcile).
-		if st := s.State[n]; st == nil || st.State.MergedNoticePosted || c.DryRun {
+		// review: silent, with a warning every reconcile). The change
+		// then lets go of the PR, which nothing may reopen, so the plan
+		// opens it a new one: kept, the change had no open PR, and the
+		// PRs above it none that could reach the branch (team1868 #238).
+		st := s.State[n]
+		if st == nil || st.State.PR != pr.Number || c.DryRun {
 			return false, nil
 		}
-		// Said only while Gerrit still says the change is open: this
-		// look's may be older than a submit (fifteenth review).
+		// Only while Gerrit still says the change is open: this look's
+		// may be older than a submit (fifteenth review).
 		if now, err := c.Gerrit.GetChange(ctx, n); err != nil {
 			return false, err
 		} else if now.Status != "NEW" {
 			return false, nil
 		}
-		note := fmt.Sprintf("GitHub shows this PR merged into `%s`, by the bridge's own push (its branch came to hold this PR's commits, "+
-			"after its Gerrit change was moved in a chain), not by anyone's merge: [change %d](%s) stays open in Gerrit, and this PR no "+
-			"longer follows it.\n\n%s", forGitHub(pr.Base.Ref), n, ch.URL, noticeMarker)
-		if _, err := c.GitHub.CreateIssueComment(ctx, pr.Number, note); err != nil {
-			return false, err
+		if !st.State.MergedNoticePosted {
+			note := fmt.Sprintf("GitHub shows this PR merged into `%s`, by the bridge's own push (its branch came to hold this PR's commits, "+
+				"after its Gerrit change was moved in a chain), not by anyone's merge: [change %d](%s) stays open in Gerrit, and gets a new "+
+				"PR, as this one no longer follows it.\n\n%s", forGitHub(pr.Base.Ref), n, ch.URL, noticeMarker)
+			if _, err := c.GitHub.CreateIssueComment(ctx, pr.Number, note); err != nil {
+				return false, err
+			}
+			c.notice(ctx, n, ch, forGerrit(fmt.Sprintf("GitHub shows PR #%d merged by the bridge's own push (after this change was moved in a chain), "+
+				"not by anyone's merge: this change stays open here, and gets a new PR, as that one no longer follows it.", pr.Number)))
+			c.Logger.Warn("GitHub shows a PR merged by the bridge's own push; leaving its change, for a new PR", "change", n, "pr", pr.Number, "into", pr.Base.Ref)
 		}
-		c.notice(ctx, n, ch, forGerrit(fmt.Sprintf("GitHub shows PR #%d merged by the bridge's own push (after this change was moved in a chain), "+
-			"not by anyone's merge: this change stays open here, and that PR no longer follows it.", pr.Number)))
-		c.Logger.Warn("GitHub shows a PR merged by the bridge's own push; leaving its change", "change", n, "pr", pr.Number, "into", pr.Base.Ref)
-		return false, c.updateState(ctx, n, "merged by the bridge's push notice", func(st *state.Change) { st.State.MergedNoticePosted = true })
+		return false, c.updateState(ctx, n, fmt.Sprintf("Unlink PR #%d, merged by the bridge's push", pr.Number), func(st *state.Change) {
+			if st.State.PR == pr.Number {
+				unlinkPR(st)
+			}
+		})
 	}
 	if !s.GitHubOwned {
 		// Gerrit's change is Gerrit's: a merge on GitHub (into a bridge
@@ -1878,6 +1888,19 @@ func (c *Code) mergedOnGitHub(ctx context.Context, s *Snapshot, n int, ch *Gerri
 	}
 	return c.abandonMerged(ctx, n, pr, fmt.Sprintf("Merged on GitHub by %s in PR #%d, as %s on %s, but Gerrit could not show it merged. Abandoned, since it is merged.",
 		by, pr.Number, sha, s.Branch))
+}
+
+// unlinkPR lets go of st's PR, and of what was kept of it alone: its
+// comments' and threads' copies, its stack, base and text as last
+// written, and the reviewer sync's look. The next PR's sync copies the
+// change's comments and votes there anew (those imported from the old PR
+// stay its: their Gerrit posts name it). The branch's own records, its
+// commits and heads, stay.
+func unlinkPR(st *state.Change) {
+	st.State.PR, st.State.PRNodeID, st.State.Stack, st.State.BaseBranch = 0, "", 0, ""
+	st.State.Title, st.State.BodyHash, st.State.SyncedText, st.State.SyncedWIP = "", "", "", ""
+	st.State.Reviewers, st.State.ClosedNoticePosted, st.State.MergedNoticePosted = nil, false, false
+	st.Comments, st.Threads, st.Votes = nil, nil, nil
 }
 
 // abandonMergedElsewhere abandons change n, whose PR pr merged on GitHub

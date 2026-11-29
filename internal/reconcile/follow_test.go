@@ -1432,6 +1432,64 @@ func TestBridgeMergeNoticeOnlyWhileGerritSaysOpen(t *testing.T) {
 	}
 }
 
+// A PR GitHub shows merged by the bridge's own push (a chain reordered:
+// the branch below came to hold it) can never be reopened, so its change,
+// still open in Gerrit, gets a new PR, and the PRs above it one they can
+// reach the branch through (team1868 #238, whose change kept it, and #210
+// above it waited on a base nothing would merge). Said once; a change
+// whose notice was said before this (#238's) lets go of it too, unsaid.
+func TestBridgeMergedPRIsReplaced(t *testing.T) {
+	for _, noticed := range []bool{false, true} {
+		s, c, _ := mergedSites(t, "One (#10)\n")
+		ctx := context.Background()
+		c.GitHubOwned = true
+		c.Publishable = func(context.Context, int) (bool, bool) { return true, true } // the owner, linked
+		ci := s.changes[1]
+		r := ci.Revisions[ci.CurrentRevision]
+		r.Uploader = gerrit.AccountInfo{AccountID: 7}
+		ci.Revisions[ci.CurrentRevision], ci.Owner = r, gerrit.AccountInfo{AccountID: 7}
+		s.pulls[10].Base.Ref = "gerrit/I2"
+		s.pulls[10].MergedBy = &github.User{Login: "bot"}
+		s.push("github.git", s.changes[1].CurrentRevision, "refs/heads/gerrit/"+cid(1))
+		if noticed {
+			st, _ := c.Store.Load(ctx, 1)
+			st.State.MergedNoticePosted = true
+			st.Comments = []state.Comment{{GerritID: "m1", GitHubID: 99, Kind: kindIssueComment, Origin: "gerrit"}}
+			s.save(ctx, c.Store, 1, st)
+		}
+		for range 2 {
+			if err := c.Reconcile(ctx, Key{Branch: "main"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if s.changes[1].Status != "NEW" {
+			t.Fatalf("noticed %v: change 1 is %s", noticed, s.changes[1].Status)
+		}
+		var opened []*github.PullRequest
+		for _, pr := range s.pulls {
+			if pr.Number != 10 && pr.State == "open" {
+				opened = append(opened, pr)
+			}
+		}
+		if len(opened) != 1 || opened[0].Head.Ref != "gerrit/"+cid(1) || opened[0].Base.Ref != "main" {
+			t.Fatalf("noticed %v: opened %+v, want one PR from gerrit/%s into main", noticed, opened, cid(1))
+		}
+		st, _ := c.Store.Load(ctx, 1)
+		if st.State.PR != opened[0].Number || st.State.MergedNoticePosted || slices.ContainsFunc(st.Comments, func(m state.Comment) bool { return m.GitHubID == 99 }) {
+			t.Errorf("noticed %v: state %+v, comments %+v: want the new PR linked, nothing kept of #10", noticed, st.State, st.Comments)
+		}
+		said := 0
+		for _, b := range s.comments[10] {
+			if strings.Contains(b, "the bridge's own push") {
+				said++
+			}
+		}
+		if want := map[bool]int{false: 1}[noticed]; said != want {
+			t.Errorf("noticed %v: said %d times on #10, want %d", noticed, said, want)
+		}
+	}
+}
+
 // Where Gerrit owns the branches, a PR merged on GitHub into another
 // branch gets its notice only while Gerrit still says the change is open
 // (fourteenth review's re-read: a look older than a submit says nothing).
