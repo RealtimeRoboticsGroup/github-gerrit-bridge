@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/AustinSchuh/github-gerrit-bridge/internal/gerrit"
+	"github.com/AustinSchuh/github-gerrit-bridge/internal/github"
 	"github.com/AustinSchuh/github-gerrit-bridge/internal/state"
 )
 
@@ -78,6 +79,49 @@ func TestGitHubOwnedReapprovalOnlyForAKeptVoteAndAPush(t *testing.T) {
 		{"a vote lowered", "pusher", "sha3", 1},
 	} {
 		e, _ := reapproveEnv(t, tc.by, tc.commit, tc.vote)
+		e.sync(t)
+		if got := approvals(e, "sha3"); got != 0 {
+			t.Errorf("%s: approved again (%+v)", tc.name, e.h.reviews)
+		}
+	}
+}
+
+// GitHub dismisses approvals on a change of the PR's base too, as
+// whoever changed it, naming no commit: the bridge, moving the PR onto
+// the branch once the PR below it merged (team1868 #204). alice's vote
+// kept, she is approved again, once, saying why.
+func TestGitHubOwnedKeptVoteIsApprovedAgainAfterABaseChange(t *testing.T) {
+	e, first := reapproveEnv(t, "bridge", "", 2)
+	d := e.h.dismissals[first]
+	d.Message = github.BaseChanged
+	e.h.dismissals[first] = d
+	e.sync(t)
+	if got := approvals(e, "sha3"); got != 1 {
+		t.Fatalf("approvals of sha3 = %d; reviews %+v", got, e.h.reviews)
+	}
+	for _, rv := range e.h.reviews {
+		if rv.State == "APPROVED" && rv.CommitID == "sha3" && !strings.Contains(rv.Body, "the change of the PR's base") {
+			t.Errorf("approval says %q, want the base change named", rv.Body)
+		}
+	}
+	e.settled(t)
+	if got := approvals(e, "sha3"); got != 1 {
+		t.Errorf("approved again twice: %+v", e.h.reviews)
+	}
+}
+
+// Only GitHub's own base-change dismissal, as the bridge: not one the
+// bridge made itself (its own message), nor GitHub's message given by a
+// person dismissing it.
+func TestGitHubOwnedReapprovalOnlyForTheBridgesBaseChange(t *testing.T) {
+	for _, tc := range []struct{ name, by, message string }{
+		{"the bridge's own dismissal", "bridge", "Gerrit disagrees."},
+		{"a person, with GitHub's words", "mallory", github.BaseChanged},
+	} {
+		e, first := reapproveEnv(t, tc.by, "", 2)
+		d := e.h.dismissals[first]
+		d.Message = tc.message
+		e.h.dismissals[first] = d
 		e.sync(t)
 		if got := approvals(e, "sha3"); got != 0 {
 			t.Errorf("%s: approved again (%+v)", tc.name, e.h.reviews)

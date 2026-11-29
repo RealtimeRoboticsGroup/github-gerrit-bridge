@@ -2134,6 +2134,9 @@ func (h *fakeGitHub) DismissReview(_ context.Context, _ int, id int64, message s
 		return h.refuseDismiss
 	}
 	h.dismiss(id, "bridge", time.Now())
+	d := h.dismissals[id]
+	d.Message = message
+	h.dismissals[id] = d
 	h.dismissed = append(h.dismissed, fmt.Sprintf("%d: %s", id, message))
 	return nil
 }

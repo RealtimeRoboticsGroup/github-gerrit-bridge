@@ -2454,8 +2454,17 @@ func (c *Comments) dismissOwn(ctx context.Context, n, pr int, rv github.Review, 
 	return true, nil
 }
 
+// stale reports whether dismissal d is GitHub's own, of an approval gone
+// stale (dismiss stale approvals): on a push (naming its commit), or on
+// the bridge's moving the PR's base (onto the branch, once the PR below
+// merged: team1868 #204), which GitHub does as the bridge, with its
+// message. Never one the bridge made itself, nor a person's.
+func (c *Comments) stale(d github.Dismissal) bool {
+	return d.Commit != "" || (c.mine(d.By) && d.Message == github.BaseChanged)
+}
+
 // reapprove approves again, as its reviewer, GitHub approval rv that
-// GitHub itself dismissed on a push (dismiss stale approvals) when Gerrit
+// GitHub itself dismissed on a push or a base change (stale()) when Gerrit
 // kept the reviewer's vote across that patch set (its copyCondition: a
 // trivial rebase, say). Where GitHub owns the branches its approvals are
 // the gate, and Gerrit's vote said nothing new to post: the PR was held
@@ -2484,8 +2493,8 @@ func (c *Comments) reapprove(ctx context.Context, n, pr int, rv github.Review, m
 		}
 		*dismissals = ds
 	}
-	if d, ok := (*dismissals)[rv.ID]; !ok || d.State != "approved" || d.Commit == "" {
-		return nil // a person's or a bot's call, not a push's
+	if d, ok := (*dismissals)[rv.ID]; !ok || d.State != "approved" || !c.stale(d) {
+		return nil // a person's or a bot's call, not a push's or a base change's
 	}
 	_, user, err := c.asUser(ctx, rv.User)
 	if err != nil {
@@ -2532,8 +2541,12 @@ func (c *Comments) reapprove(ctx context.Context, n, pr int, rv github.Review, m
 			return nil
 		}
 	}
-	body := fmt.Sprintf("In [Gerrit](%s), @%s's Code-Review %s carried over to patch set %d; GitHub dismissed the approval on the push.",
-		c.Gerrit.ChangeURL(c.Project, n), rv.User.Login, voteString(vote.Value), ps)
+	why := "the push"
+	if d := (*dismissals)[rv.ID]; d.Commit == "" {
+		why = "the change of the PR's base"
+	}
+	body := fmt.Sprintf("In [Gerrit](%s), @%s's Code-Review %s carried over to patch set %d; GitHub dismissed the approval on %s.",
+		c.Gerrit.ChangeURL(c.Project, n), rv.User.Login, voteString(vote.Value), ps, why)
 	out, err := p.api.CreateReview(ctx, pr, github.NewReview{CommitID: sha, Event: "APPROVE", Body: body})
 	var ae *github.APIError
 	if errors.As(err, &ae) && ae.Status >= 400 && ae.Status < 500 && ae.Status != http.StatusConflict && ae.Status != http.StatusTooManyRequests && ae.RetryAfter == 0 {

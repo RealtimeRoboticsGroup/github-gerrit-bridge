@@ -816,7 +816,13 @@ Gerrit                         GitHub
     approved again, as its reviewer (their link), on the new head, if
     Gerrit kept their vote across that patch set (a trivial rebase), once
     per dismissed approval; not their own change, nor after a person's
-    or a bot's dismissal.
+    or a bot's dismissal. GitHub dismisses approvals on a change of the
+    PR's base too, as whoever changed it, naming no commit: the bridge,
+    moving a PR onto the branch once the PR below it merged (team1868
+    #204). That dismissal, by the bridge's account with GitHub's own
+    message ("The base branch was changed."), is approved again the
+    same way; one with any other message (the bridge's own) or by anyone
+    else is not.
 
 The general form: for every PR, if its head's parent is the current head
 of the PR below it, the PR stays in the stack. Otherwise it gets a frozen

@@ -516,8 +516,16 @@ type Dismissal struct {
 	State, By string
 	Bot       bool
 	Commit    string
-	At        time.Time
+	// Message is the dismissal's message: GitHub's own (BaseChanged), or
+	// whoever dismissed it's.
+	Message string
+	At      time.Time
 }
+
+// BaseChanged is the message of GitHub's own dismissal of a PR's
+// approvals when its base branch is changed (where stale approvals are
+// dismissed), as whoever changed it.
+const BaseChanged = "The base branch was changed."
 
 // Dismissals returns PR n's dismissed reviews, by review id, from its
 // events.
@@ -530,6 +538,7 @@ func (c *Client) Dismissals(ctx context.Context, n int) (map[int64]Dismissal, er
 			State    string `json:"state"`
 			ReviewID int64  `json:"review_id"`
 			Commit   string `json:"dismissal_commit_id"`
+			Message  string `json:"dismissal_message"`
 		} `json:"dismissed_review"`
 	}
 	evs, err := list[event](ctx, c, c.RepoPath(fmt.Sprintf("issues/%d/events", n)))
@@ -541,7 +550,7 @@ func (c *Client) Dismissals(ctx context.Context, n int) (map[int64]Dismissal, er
 		if e.Event != "review_dismissed" || e.DismissedReview == nil {
 			continue
 		}
-		d := Dismissal{State: strings.ToLower(e.DismissedReview.State), Commit: e.DismissedReview.Commit, At: e.CreatedAt}
+		d := Dismissal{State: strings.ToLower(e.DismissedReview.State), Commit: e.DismissedReview.Commit, Message: e.DismissedReview.Message, At: e.CreatedAt}
 		if e.Actor != nil {
 			d.By, d.Bot = e.Actor.Login, e.Actor.Type == "Bot"
 		}

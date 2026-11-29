@@ -743,7 +743,7 @@ func TestETagCacheKeepsAPageOfPRs(t *testing.T) {
 }
 
 // Dismissals come from a PR's events: what each dismissed review was,
-// who dismissed it, and when.
+// who dismissed it, saying what, and when.
 func TestDismissals(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/repos/o/r/issues/5/events" {
@@ -761,7 +761,7 @@ func TestDismissals(t *testing.T) {
 	defer srv.Close()
 	c := &Client{BaseURL: srv.URL, Tokens: StaticToken("t"), Owner: "o", Repo: "r"}
 	ds, err := c.Dismissals(context.Background(), 5)
-	want := map[int64]Dismissal{70: {State: "approved", By: "maint", At: time.Date(2026, 10, 19, 11, 0, 0, 0, time.UTC)},
+	want := map[int64]Dismissal{70: {State: "approved", By: "maint", Message: "no", At: time.Date(2026, 10, 19, 11, 0, 0, 0, time.UTC)},
 		71: {State: "approved", By: "pusher", Commit: "abc", At: time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)},
 		72: {State: "approved", By: "app[bot]", Bot: true, At: time.Date(2026, 10, 19, 13, 0, 0, 0, time.UTC)}}
 	if err != nil || !reflect.DeepEqual(ds, want) {
