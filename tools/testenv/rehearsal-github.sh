@@ -46,6 +46,9 @@ gerrit_as() {
     -X "$2" "${G}/a/$3" ${4:+-d "$4"} | tail -c +5
 }
 gerrit() { gerrit_as AustinSchuh GET "$1"; }
+# shellcheck source=tools/testenv/rehearsal-cleanup.sh
+source "$(dirname "$0")/rehearsal-cleanup.sh"
+trap 'cleanup_run "${R}" "${P}" "gh-${RUN}-"' EXIT
 
 wait_for() {
   local what="$1"; shift

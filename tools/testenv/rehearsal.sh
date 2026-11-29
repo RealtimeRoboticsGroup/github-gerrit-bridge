@@ -61,6 +61,9 @@ gerrit_as() {
     -X "$2" "${G}/a/$3" ${4:+-d "$4"} | tail -c +5
 }
 gerrit() { gerrit_as AustinSchuh GET "$1"; }
+# shellcheck source=tools/testenv/rehearsal-cleanup.sh
+source "$(dirname "$0")/rehearsal-cleanup.sh"
+trap 'cleanup_run "${R}" bridge-scratch "brt-${RUN}-"' EXIT
 
 # wait_for <description> <command...>: retry until the command succeeds.
 wait_for() {
