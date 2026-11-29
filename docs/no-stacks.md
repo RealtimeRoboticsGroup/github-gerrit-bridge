@@ -1,16 +1,17 @@
 # Proposal: relation chains without GitHub stacks
 
-Status: proposed 2026-11-28, for review. Nothing here is built yet.
+Status: proposed 2026-11-28; the owner's decisions of 2026-11-28 are in.
+Nothing here is built yet.
 
 ## Summary
 
 The bridge stops putting Gerrit-born relation chains into GitHub's native
 stacks. Each PR still has the branch of the change below it as its base,
 so every diff stays the change's own (rule 2, design §5.4). When a PR
-merges on GitHub, the bridge rebases the chain above it in Gerrit, which
-the ordinary export then pushes to the PRs. GitHub no longer rewrites a
-bridge branch behind the bridge's back: Gerrit decides the chain, the
-bridge does every push, and GitHub only merges.
+merges on GitHub, the bridge rebases what stood on it in Gerrit, which the
+ordinary export then pushes to the PRs. GitHub no longer rewrites a
+bridge branch behind the bridge's back: Gerrit decides the chain and the
+votes, the bridge does every push, and GitHub only merges.
 
 Stacks made on GitHub by people (GitHub-born PRs nobody touched in
 Gerrit) are left exactly as they are.
@@ -30,9 +31,8 @@ do for us, and it is the source of most of what went wrong:
   at 00:22:10 on 2026-11-29.
 - **GitHub refuses to change a stacked PR's base.** Every reorder or
   freeze dissolves the stack and makes it again (the `Unstack` /
-  `CreateStack` / `AddToStack` churn on every PR's timeline), and the
-  base changes dismiss approvals (e2fbae7 approves again). bc923b8 had to
-  move `Unstack` before the push for this.
+  `CreateStack` / `AddToStack` churn on every PR's timeline). bc923b8 had
+  to move `Unstack` before the push for this.
 - **GitHub's own quirks.** It keeps a merged bottom in the stack; making
   a stack again fails for a PR with auto-merge on, which GitHub then no
   longer restacks; a stacked PR merges only through the asynchronous merge
@@ -72,15 +72,16 @@ rebase.
 
 Proposed: once Gerrit has the merge (Follow, then the change marked merged
 at the merge commit, design §3.1), the bridge rebases, in Gerrit, every
-open Gerrit-born change standing on a patch set of the merged change, with
-the chain above each:
+open Gerrit-born change standing on a patch set of the merged change, and
+everything above it (the owner's decision: everything, as GitHub's
+restack moves every layer above today):
 
-1. `POST /changes/{top}/rebase:chain` on the top of each such chain, with
-   `on_behalf_of_uploader: true`: each change is rebased onto its parent's
-   current patch set, the bottom onto the branch, and each new patch set
-   is its uploader's, as GitHub's restack was imported as. A rebase that
-   changes no code is `TRIVIAL_REBASE`, and the copy conditions keep the
-   votes, as for the import of GitHub's restack today.
+1. `POST /changes/{top}/rebase:chain` on the top of each chain standing on
+   it, with `on_behalf_of_uploader: true`: each change is rebased onto its
+   parent's current patch set, the bottom onto the branch, and each new
+   patch set is its uploader's, as GitHub's restack was imported as. A
+   rebase that changes no code is `TRIVIAL_REBASE`, and the copy
+   conditions keep the votes, as for the import of GitHub's restack.
 2. The ordinary export pushes each new patch set to its PR (a merge of the
    new parent onto the PR's history, design §5.2.1): a push of the
    bridge's own, so CI starts within seconds.
@@ -93,39 +94,101 @@ rebase it in Gerrit, as GitHub's conflicting restack (`dirty`) does today.
 `rebase:chain` is idempotent: a chain already rebased is answered "up to
 date", which counts as done. The rule is level-triggered (design §4.1):
 any reconcile that finds a Gerrit-born change on a merged change's patch
-set does it, however the merge happened (the merge button, `/submit`, a
-merge commit), so a restart or a missed event only delays it.
+set does it, however the merge happened (the merge button, a merge
+commit, a `/submit` no longer running), so a restart or a missed event
+only delays it. A `/submit` holding the chain changes that, next.
 
-GitHub-born PRs are not rebased: their branches are their authors', and
-GitHub restacks their own stacks as before (the rule that the bridge never
-changes a GitHub-born PR nobody touched in Gerrit). A Gerrit-born change
-above a GitHub-born one is rebased once GitHub's restack of the one below
-is imported.
-
-### `/submit` up a chain
+### `/submit` up a chain: one rebase per layer
 
 The layers are found by the PRs' bases instead of `GetStack`: from the
 commented PR down, each base that is another of the bridge's PR heads is
-the layer below, until the target branch. Then, as now, bottom first, one
-at a time, each at the code the commenter saw or a pure rebase since:
+the layer below, until the target branch.
+
+Rebasing everything after each merge would rebase the layers still to
+merge again and again: n merges, each rebasing the n−k layers left, each
+rebase a new patch set and a CI run on every one of them, O(n²). So while
+a `/submit` climbs, it holds its chain, and only the next layer moves
+(the owner's suggestion):
 
 1. merge the bottom (`PUT /pulls/{n}/merge`, pinned to its head: no stack,
    so the synchronous API works);
-2. wait for the rebase of the next layer (above), its export and its
+2. rebase only the next layer, alone (`POST /changes/{n}/rebase`, onto the
+   branch, on behalf of its uploader), and wait for its export and its
    checks;
-3. merge it, and so on.
+3. merge it, and so on up to the commented PR;
+4. then, merged or stopped, let go of the chain: the rule above rebases
+   whatever is left above, once.
+
+Each layer is rebased once and built once: n patch sets and n CI runs. A
+layer is still merged only at the code the commenter saw or a pure rebase
+since, as now.
+
+While the chain is held, the layers above the next one stand on an
+outdated patch set of the one below, which rule 2 would freeze. They are
+left where they are instead, held by the climb, which the bridge itself
+records (not read from GitHub): the next layer's new patch set is pushed
+onto its PR's history (§5.2.1), so it descends from the head the layer
+above was based on, and that layer's diff on GitHub stays its own. The
+hold lives with the climb (in memory, as the climb's own memo does): after
+a restart the climb is refused, as now, and the rule above rebases the
+rest.
 
 Step 2 is the bridge's own work, so the climb waits on Gerrit and on its
 own push, not on GitHub's restack. Whether `HeadHints` and `runCI` are
 still needed is for the experiment to say.
+
+### Mixed chains: Gerrit decides
+
+The bridge rebases only Gerrit-born changes: a GitHub-born PR's branch is
+its author's (the rule that the bridge never changes a GitHub-born PR
+nobody touched in Gerrit). Where a chain mixes them, the bridge falls back
+on Gerrit and does nothing clever (the owner's decision):
+
+- A GitHub-born change standing on a merged one is not rebased. It stays
+  on the merged change's patch set, as Gerrit has it (Gerrit shows that it
+  needs a rebase), and the rule-2 frozen base keeps its diff its own, with
+  the frozen PR's note to rebase it in Gerrit. Gerrit's Rebase button
+  makes a patch set, which the bridge appends to the author's branch as
+  for any Gerrit edit: that is a Gerrit interaction.
+- Gerrit-born changes above it are left with it: the bridge rebases a
+  chain only up to the first change it does not rebase.
+- `/submit` climbing into such a layer stops there, saying to rebase it in
+  Gerrit (or to merge it first), with the layers below it merged.
+
+### Votes and approvals: Gerrit decides
+
+Today GitHub dismisses approvals itself, on every push and on every base
+change (team1868's ruleset has `dismiss_stale_reviews_on_push` on), and
+the bridge approves again what Gerrit kept (e2fbae7, and the reapproval
+before it): a dismissal and an approval on every rebase, for nothing.
+
+Proposed (the owner's decision: keep Gerrit's behavior, no re-approval):
+GitHub's own dismissal is turned off (`dismiss_stale_reviews_on_push:
+false`; to check: that this stops the dismissal on a base change too), and
+the bridge's vote sync, which already dismisses a GitHub approval whose
+Gerrit vote is not on the current patch set, is the only dismissal. So a
+vote carries over exactly when Gerrit's copy condition carries it, and the
+reapproval code goes.
+
+Without GitHub's dismissal, an approval of the old head stands on GitHub
+until the bridge dismisses it, and the merge button could merge new code
+on it meanwhile:
+
+- **The bridge's own pushes:** the patch set is in Gerrit, its votes
+  copied or not, before the push. The bridge dismisses the approvals
+  Gerrit did not carry before it pushes the patch set.
+- **Pushes made on GitHub** (to a GitHub-born PR, or anyone's to a
+  bridge branch): the approval stands until the import and the vote sync.
+  `gerrit/sync` is pending until then, so making it a required check on
+  the target branch closes that window, if its success is posted only
+  after the vote sync.
 
 ### Where Gerrit owns the branch (AOS)
 
 Stacks are only a view there: nothing merges on GitHub, and replication
 writes the target branch. Without them, the swap-and-retarget at submit
 (design §6.7) no longer unstacks first. Proposed for both owners, so there
-is one shape; it could be done for GitHub-owned first and AOS after, if
-the owner prefers.
+is one shape; it could be done for GitHub-owned first and AOS after.
 
 ## What goes away
 
@@ -138,51 +201,58 @@ the owner prefers.
   wait for "GitHub to move it onto the branch".
 - Importer: imports of GitHub's restacks of the bridge's branches (they
   no longer happen; a push someone else makes is still imported as now).
+- Votes: the reapproval after GitHub's dismissals, on a push or a base
+  change (e2fbae7 and the one before it).
 - Likely, depending on the experiment: `HeadHints`, `lookPastPR`,
   `runCI` and `ci.github_workflow`, `climbLag`.
 
 What stays: rule 1 and rule 2, frozen bases, `parkBeforePush` (a PR's
 base must never come to hold its head; that is not about stacks), the
-relation chain block, approvals copied again after the bridge's base
-changes (e2fbae7), and everything about GitHub-born stacks.
+relation chain block, the vote sync's own dismissals, and everything
+about GitHub-born stacks.
 
 ## What it costs
 
-- **The bridge takes over the restack.** One `rebase:chain` call per
-  chain after a merge, through Gerrit, which already decides whether the
-  rebase is clean.
+- **The bridge takes over the restack:** one rebase per layer while a
+  `/submit` climbs, one `rebase:chain` per chain otherwise, through
+  Gerrit, which already decides whether a rebase is clean.
 - **No stack view on GitHub** for Gerrit-born chains, and no "merge stack"
   button. `/submit` on the top still merges the chain.
-- **A Gerrit permission:** the bridge's group needs Rebase on
-  `refs/heads/*`, and each uploader may have to be allowed to upload, for
-  the rebase on their behalf (to check on 3.14, below).
+- **Gerrit permissions:** whatever rebasing on the uploader's behalf
+  needs on 3.14 (the owner's decision: what is needed today), found by
+  the experiment and added to the setup checklist (design §3.1).
+- **GitHub settings on team1868:** stale-review dismissal off, and
+  `gerrit/sync` required.
 
-## Open questions
+## Decisions (2026-11-28)
 
-1. **Rebase what?** Only the chain up to a `/submit`'s PR, or every
-   Gerrit-born change standing on the merged one? GitHub's restack today
-   moves every layer above, so this proposes all of them.
-2. **Permissions for `on_behalf_of_uploader`** on 3.14: what the bridge
-   needs, what the uploader needs, and what a refusal looks like (then:
-   a notice, the chain left as it is).
-3. **Base changes dismiss approvals.** Moving the bottom PR's base to the
-   target branch dismisses its approvals, as GitHub's restack does now;
-   e2fbae7 approves again. Unchanged, but worth watching in the
-   experiment.
-4. **Mixed chains** (Gerrit-born on GitHub-born): the Gerrit-born part
-   waits for GitHub's restack of the GitHub-born layer, as now. Rare.
-5. **team1868's existing stacks** are dissolved by the switch. That is a
-   change on a production repository, made once.
+1. Rebase everything standing on a merged change; while a `/submit`
+   climbs, only the next layer, the rest once at the end.
+2. Gerrit permissions: whatever is needed today.
+3. Votes are Gerrit's: no re-approval of GitHub's dismissals; GitHub's
+   own dismissal off.
+4. Mixed chains fall back on Gerrit: the bridge rebases only Gerrit-born
+   changes, and stops where it reaches one it does not.
+5. The bridge's existing stacks on team1868 are dissolved.
+
+## Still open
+
+1. Whether `dismiss_stale_reviews_on_push: false` also stops GitHub's
+   dismissal on a base change.
+2. Whether `gerrit/sync` can wait for the vote sync before its success,
+   and whether team1868 wants it required.
+3. What `rebase:chain` and `on_behalf_of_uploader` need, and do, on 3.14.
 
 ## Experiment first
 
 Behind a setting (`github.stacks: false`; default unchanged):
 
-1. Build the shape and the rebase after a merge; leave the climb's waits
-   as they are.
-2. Check on the test Gerrit what `rebase:chain` does on 3.14 (that,
-   called on a chain's top, it rebases the top and every ancestor up to
-   the merged one) and the permissions (question 2).
+1. Build the shape, the rebase after a merge and the climb's one-layer
+   rebase.
+2. On the test instance: what `rebase:chain` does on 3.14 (that, called on
+   a chain's top, it rebases the top and every ancestor up to the merged
+   one), the permissions it needs, and whether a base change dismisses
+   approvals with stale-review dismissal off (still open, 1 and 3).
 3. Run the GitHub-owned rehearsal's stack steps with stacks off, as many
    times as the 50 merges the lag numbers came from, and compare: how
    long until the PR shows the new head, and until its CI starts, after
