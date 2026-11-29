@@ -2503,6 +2503,49 @@ func (e *githubRefused) Error() string {
 	return fmt.Sprintf("GitHub refused the push of changes %v (moved since the look: %v)", e.changes, e.moved)
 }
 
+// standsOn is the changes of push a (those in bySpec, 0 aside) that
+// change n's push stands on: the one whose patch set is n's parent in
+// Gerrit. n's push brings that one's new commit along, Gerrit's own or the
+// one appended for it in this push (which n's appended commit is made on,
+// appendCommits).
+func standsOn(s *Snapshot, a Action, bySpec map[int][]string, n int) []int {
+	ch := s.Changes[n]
+	if ch == nil || ch.Parent == "" {
+		return nil
+	}
+	var out []int
+	for _, m := range sortedKeys(bySpec) {
+		if below := s.Changes[m]; m != 0 && m != n && below != nil && below.Revision == ch.Parent {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// pushOrder is bySpec's changes, each after those it stands on (0, no
+// change's, first; a cycle, never expected, in number order).
+func pushOrder(s *Snapshot, a Action, bySpec map[int][]string) []int {
+	var order []int
+	done := map[int]bool{}
+	for len(order) < len(bySpec) {
+		progress := false
+		for _, n := range sortedKeys(bySpec) {
+			if done[n] || slices.ContainsFunc(standsOn(s, a, bySpec, n), func(m int) bool { return !done[m] }) {
+				continue
+			}
+			order, done[n], progress = append(order, n), true, true
+		}
+		if !progress {
+			for _, n := range sortedKeys(bySpec) {
+				if !done[n] {
+					order, done[n] = append(order, n), true
+				}
+			}
+		}
+	}
+	return order
+}
+
 // mark records e's changes in the export's refused set.
 func (e *githubRefused) mark(refused map[int]string) {
 	for _, n := range e.changes {
@@ -2712,8 +2755,16 @@ func (c *Code) applyOne(ctx context.Context, s *Snapshot, a Action) error {
 					// One change GitHub refuses (its push protection on a
 					// token-shaped string in it, say) must not stop the
 					// rest: each change's alone, and those refused wait
-					// (eighth audit).
-					for _, n := range sortedKeys(bySpec) {
+					// (eighth audit). Bottom up: one standing on a change
+					// left out waits too, since its push would bring that
+					// change's new commit, shown in its PR as its own.
+					skipped := map[int]bool{}
+					for _, n := range pushOrder(s, a, bySpec) {
+						if below := slices.IndexFunc(standsOn(s, a, bySpec, n), func(m int) bool { return skipped[m] }); below >= 0 {
+							c.Logger.Warn("a change's push waits for the change below it, left out", "change", n, "below", standsOn(s, a, bySpec, n)[below])
+							moved, skipped[n] = append(moved, n), true
+							continue
+						}
 						one := append([]string{"push", "--porcelain", "--atomic", url}, bySpec[n]...)
 						out1, err1 := c.Mirror.GitEnv(ctx, env, nil, one...)
 						switch {
@@ -2725,7 +2776,7 @@ func (c *Code) applyOne(ctx context.Context, s *Snapshot, a Action) error {
 							// next look; the rest go on (rehearsal #602: one
 							// such branch stopped every push of the branch).
 							c.Logger.Warn("a change's branch moved since the look; left for the next reconcile", "change", n, "out", string(out1))
-							moved = append(moved, n)
+							moved, skipped[n] = append(moved, n), true
 						case n == 0 || !strings.Contains(string(out1), "[remote rejected]"):
 							// No one change's, or not refused for what it is
 							// (a branch moved under the lease, the network):
@@ -2733,7 +2784,7 @@ func (c *Code) applyOne(ctx context.Context, s *Snapshot, a Action) error {
 							return fmt.Errorf("%w\n%s", err, out)
 						default:
 							c.Logger.Warn("GitHub refused a change's push; withholding it", "change", n, "err", err1, "out", string(out1))
-							rejected = append(rejected, n)
+							rejected, skipped[n] = append(rejected, n), true
 						}
 					}
 					pushed[url] = time.Now()

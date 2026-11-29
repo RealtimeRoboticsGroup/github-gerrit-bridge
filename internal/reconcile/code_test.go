@@ -5273,3 +5273,99 @@ func TestPushLeavesOnlyTheChangeWhoseBranchMoved(t *testing.T) {
 		t.Errorf("withheld %v, notices %q: want left out, unsaid", snap2.Withheld[1], s.reviewMsgs[1])
 	}
 }
+
+// A change left out of a push (its branch moved since the look, or
+// GitHub refused it for what is in it) leaves out what stands on it too:
+// pushed alone, the change above would bring the one below's new commit,
+// which its PR, based on the branch below, would show as its own. The
+// changes below it and beside it are pushed.
+func TestPushLeavesWhatStandsOnALeftOutChange(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		pushLeavesAbove(t, refused, map[int]int{1: 1, 2: 2, 3: 3, 4: 4})
+	}
+	// Whatever the changes' numbers: bottom up, not in number order.
+	pushLeavesAbove(t, false, map[int]int{1: 3, 2: 2, 3: 1, 4: 4})
+}
+
+// pushLeavesAbove is the test with layer l of the chain change num[l]
+// (layers 1 <- 2 <- 3, and 4 beside).
+func pushLeavesAbove(t *testing.T, refused bool, num map[int]int) {
+	{
+		s := newSites(t)
+		ctx := context.Background()
+		c, _ := s.code(ctx)
+		if refused {
+			hook := filepath.Join(s.dir, "github.git", "hooks", "pre-receive")
+			os.WriteFile(hook, []byte("#!/bin/sh\nwhile read old new ref; do\n"+
+				"  [ \"$new\" = 0000000000000000000000000000000000000000 ] && continue\n"+
+				"  if git log -p \"$new\" --not --all | grep -q 'ghp_'; then echo 'GH013: Push cannot contain secrets' >&2; exit 1; fi\n"+
+				"done\n"), 0o755)
+		}
+		m0 := s.commit("", "a.txt", "a\n", "base")
+		s.push("gerrit.git", m0, "refs/heads/main")
+		s.push("github.git", m0, "refs/heads/main")
+		// Gerrit's chain 1 <- 2 <- 3, and 4 beside it: the new patch sets.
+		rev := map[int]string{}
+		parent := m0
+		for n := 1; n <= 4; n++ {
+			if n == 4 {
+				parent = m0
+			}
+			content := fmt.Sprintf("%d\n", n)
+			if n == 2 && refused {
+				content = "token = ghp_abcdefghijklmnopqrstuvwxyz0123456789\n"
+			}
+			rev[n] = s.commit(parent, fmt.Sprintf("f%d.txt", n), content, fmt.Sprintf("C%d\n\nChange-Id: %s\n", num[n], cid(num[n])))
+			parent = rev[n]
+		}
+		// Their PRs' heads as the look saw them; 2's has moved since,
+		// unless GitHub refuses it instead.
+		gh := map[int]string{}
+		for n := 1; n <= 4; n++ {
+			gh[n] = s.commit(m0, fmt.Sprintf("old%d.txt", n), "o\n", fmt.Sprintf("Old %d", n))
+			s.push("github.git", gh[n], "refs/heads/gerrit/"+cid(num[n]))
+		}
+		if !refused {
+			s.push("github.git", s.commit(m0, "moved.txt", "m\n", "Pushed meanwhile"), "refs/heads/gerrit/"+cid(num[2]))
+		}
+		for n := 1; n <= 4; n++ {
+			s.push("gerrit.git", rev[n], fmt.Sprintf("refs/heads/tmp%d", n))
+			s.push("gerrit.git", gh[n], fmt.Sprintf("refs/heads/old%d", n))
+		}
+		s.git("m.git", "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/gerrit/heads/*")
+		snap := &Snapshot{Branch: "main", DefaultBranch: "main", Changes: map[int]*GerritChange{}, State: map[int]*state.Change{}}
+		a := Action{Kind: PushBranches, Refs: map[string]string{}, Leases: map[string]string{}, Appends: map[string]Append{}}
+		for n := 1; n <= 4; n++ {
+			p := m0
+			if n == 2 || n == 3 {
+				p = rev[n-1]
+			}
+			snap.Changes[num[n]] = &GerritChange{Number: num[n], ChangeID: cid(num[n]), Status: "NEW", Revision: rev[n], Parent: p, PatchSet: 2}
+			name := "gerrit/" + cid(num[n])
+			a.Appends[name] = Append{Change: num[n], PatchSet: 2, Revision: rev[n], Onto: gh[n], Lease: gh[n]}
+			a.Leases[name] = gh[n]
+		}
+		err := c.applyOne(ctx, snap, a)
+		var gr *githubRefused
+		if !errors.As(err, &gr) {
+			t.Fatalf("refused %v: push: %v", refused, err)
+		}
+		wantMoved, wantRejected := []int{num[2], num[3]}, []int(nil)
+		if refused {
+			wantMoved, wantRejected = []int{num[3]}, []int{num[2]}
+		}
+		if !slices.Equal(gr.moved, wantMoved) || !slices.Equal(gr.changes, wantRejected) {
+			t.Errorf("refused %v: moved %v, rejected %v; want %v, %v", refused, gr.moved, gr.changes, wantMoved, wantRejected)
+		}
+		for n := 1; n <= 4; n++ {
+			head := s.ref("github.git", "refs/heads/gerrit/"+cid(num[n]))
+			pushed := head != gh[n] && !strings.Contains(head, "moved")
+			if n == 2 && !refused {
+				pushed = s.git("github.git", "log", "-1", "--format=%s", head) != "Pushed meanwhile"
+			}
+			if want := n == 1 || n == 4; pushed != want {
+				t.Errorf("refused %v: change %d pushed %v, want %v", refused, n, pushed, want)
+			}
+		}
+	}
+}
