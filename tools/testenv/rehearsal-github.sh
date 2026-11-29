@@ -439,9 +439,10 @@ for pair in "${N7A}:${N7B}" "${N7B}:${N7C}"; do
 done
 if [[ "${STACKS}" != true ]]; then
   # The climb rebased each layer above the bottom once, alone (no
-  # rebase of the whole chain after every merge).
+  # rebase of the whole chain after every merge): patch set 1, the
+  # climb's rebase, then GitHub's squash (A, never rebased, ends at 2).
   ps_of() { gerrit "changes/$(change "$1")?o=ALL_REVISIONS" | jq -r '[.revisions[]._number] | max'; }
-  check "B and C were each rebased once" test "$(ps_of "Climb B ${RUN}")$(ps_of "Climb C ${RUN}")" == 22
+  check "B and C were each rebased once" test "$(ps_of "Climb A ${RUN}")$(ps_of "Climb B ${RUN}")$(ps_of "Climb C ${RUN}")" == 233
 fi
 wait_for "Gerrit's main follows" followed main
 for l in A B C; do
