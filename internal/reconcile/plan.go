@@ -159,6 +159,31 @@ func (s *Snapshot) movedByGitHub(pr *github.PullRequest, parent string) bool {
 	return false
 }
 
+// restackingOnto reports whether pr, whose change's parent is parent, is
+// in a stack on the branch of an open change whose older patch set parent
+// is, and whose current patch set is an import from GitHub (its restack
+// of that change's PR, after a merge below).
+func (s *Snapshot) restackingOnto(pr *github.PullRequest, parent string, mirrored map[int]*GerritChange) bool {
+	if pr == nil || pr.State != "open" || !slices.ContainsFunc(s.Stacks, func(st *github.Stack) bool { return slices.Contains(st.Numbers(), pr.Number) }) {
+		return false
+	}
+	for m, c := range mirrored {
+		st := s.State[m]
+		if st == nil || c.Revision == parent || pr.Base.Ref != s.head(m, c.ChangeID) {
+			continue
+		}
+		older, imported := false, false
+		for _, r := range st.Revisions {
+			older = older || r.GerritSHA == parent
+			imported = imported || (r.GerritSHA == c.Revision && r.Imported)
+		}
+		if older && imported {
+			return true
+		}
+	}
+	return false
+}
+
 // isForkHead reports whether head is a branch in a fork. No PR can be
 // based on one, so a change above it gets a frozen base.
 func isForkHead(head string) bool {
@@ -526,6 +551,17 @@ func MakePlan(s *Snapshot) *Plan {
 			// it, its base changes dismissing approvals and its old commit
 			// conflicting with the squash.
 			d.Base = s.Branch
+		case s.GitHubOwned && s.restackingOnto(prFor[n], c.Parent, mirrored):
+			// On an older patch set of the change below, whose newer one
+			// is GitHub's restack of its PR, imported, while this PR is
+			// still in the stack on that change's branch: GitHub restacks
+			// it next. A frozen base would take it out of the stack, so
+			// GitHub never did (team1868 #209, frozen between the import
+			// of #206's restack and its own, then merged into the frozen
+			// base). Its base and stack wait, as for a push not yet
+			// imported.
+			d.Base = prFor[n].Base.Ref
+			pendingPush[prFor[n].Number] = true
 		default:
 			// Outdated patch set of another change, an abandoned or
 			// private parent: pin the exact parent so the diff matches

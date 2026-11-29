@@ -1621,3 +1621,49 @@ func TestGitHubOwnedMergedPRIsLeftAlone(t *testing.T) {
 		}
 	}
 }
+
+// Where GitHub owns the branch, a merge below makes GitHub restack the
+// layers above one at a time. Between the import of one layer's restack
+// and GitHub's restack of the next, the next sits on an older patch set
+// of the change below: its PR keeps its base and stack for GitHub to
+// restack it, not frozen (team1868 #209: frozen there, taken out of the
+// stack GitHub would have restacked, then merged into the frozen base).
+// Not where Gerrit owns it, nor for a patch set uploaded in Gerrit, nor
+// for a PR not in a stack (GitHub restacks none), nor on a parent that is
+// no patch set of the change below.
+func TestGitHubRestackInProgressIsNotFrozen(t *testing.T) {
+	for _, tc := range []struct{ owned, imported, unstacked, elsewhere, waits bool }{
+		{owned: true, imported: true, waits: true}, {imported: true}, {owned: true},
+		{owned: true, imported: true, unstacked: true}, {owned: true, imported: true, elsewhere: true},
+	} {
+		w := newWorld(t)
+		w.githubOwned = tc.owned
+		w.upload(1, "a1", "m0")
+		w.upload(2, "b1", "a1")
+		w.upload(3, "c1", "b1")
+		w.converge()
+		// Change 1's new patch set: GitHub's restack of its PR, imported.
+		w.parents["m1"] = []string{"m0"}
+		w.branch["main"], w.onMain["m1"], w.onGitHubMain["m1"] = "m1", true, true
+		w.upload(1, "a2", "m1")
+		head := "gerrit/" + cid(1)
+		w.branch[head] = "a2"
+		w.parents["a2"] = []string{"m1"}
+		w.state[1].Revisions = append(w.state[1].Revisions, state.Revision{PatchSet: 2, GerritSHA: "a2", GitHubSHA: "a2", Imported: tc.imported})
+		if tc.unstacked {
+			w.stacks = map[int]*github.Stack{}
+		}
+		if tc.elsewhere {
+			w.parents["x1"] = []string{"m0"}
+			w.upload(2, "b2", "x1")
+		}
+		p := MakePlan(w.snapshot())
+		d := p.Desired[2]
+		unstacked := slices.ContainsFunc(p.Actions, func(a Action) bool { return a.Kind == Unstack })
+		// Waiting: on the branch below, not frozen, and (where its stack
+		// is GitHub's to restack) left in it.
+		if waits := d.Frozen == "" && d.Base == head; waits != tc.waits || (tc.waits && unstacked) {
+			t.Errorf("%+v: change 2 base %s frozen %q, unstacked %v: %v", tc, d.Base, d.Frozen, unstacked, p.Actions)
+		}
+	}
+}
