@@ -526,6 +526,9 @@ func MakePlan(s *Snapshot) *Plan {
 	// PRs with a push not yet imported, where GitHub owns the branches:
 	// their base and stack wait for it.
 	pendingPush := map[int]bool{}
+	// reopening are PRs reopened on their old base this pass, moved (and
+	// stacked) next pass.
+	reopening := map[int]bool{}
 	for _, n := range sortedKeys(mirrored) {
 		c := mirrored[n]
 		born := s.githubBorn(n)
@@ -711,7 +714,21 @@ func MakePlan(s *Snapshot) *Plan {
 			u.State = ptr("open")
 			changed = true
 		}
-		if pr.Base.Ref != d.Base {
+		switch {
+		case pr.Base.Ref == d.Base:
+		case u.State != nil:
+			// GitHub moves no closed PR's base, nor reopens one whose base
+			// is gone: reopened first, on its base as it was (a frozen
+			// one recreated where it was, if the bridge deleted it under
+			// it: team1868 #239), and moved next pass.
+			finalBase[pr.Number] = pr.Base.Ref
+			reopening[pr.Number] = true
+			if _, frozen := frozenFor(pr.Base.Ref, s.Branch, s.DefaultBranch); frozen && pr.Base.SHA != "" {
+				if _, ok := s.GitHubBranches[pr.Base.Ref]; !ok {
+					refs[pr.Base.Ref] = pr.Base.SHA
+				}
+			}
+		default:
 			u.Base = ptr(d.Base)
 			changed = true
 		}
@@ -939,12 +956,12 @@ func MakePlan(s *Snapshot) *Plan {
 		}
 		// Growing on top keeps the stack (and its number). Wait until all
 		// the new PRs exist.
-		if rest := paths[i][len(nums):]; len(rest) > 0 && !slices.Contains(rest, 0) {
+		if rest := paths[i][len(nums):]; len(rest) > 0 && !slices.Contains(rest, 0) && !slices.ContainsFunc(rest, func(n int) bool { return reopening[n] }) {
 			p.Actions = append(p.Actions, Action{Kind: AddToStack, Stack: st.Number, PRs: rest})
 		}
 	}
 	for i, prs := range paths {
-		if claimed[i] || slices.Contains(prs, 0) || slices.ContainsFunc(prs, func(n int) bool { return inKept[n] || pendingPush[n] }) {
+		if claimed[i] || slices.Contains(prs, 0) || slices.ContainsFunc(prs, func(n int) bool { return inKept[n] || pendingPush[n] || reopening[n] }) {
 			continue
 		}
 		p.Actions = append(p.Actions, Action{Kind: CreateStack, PRs: prs})

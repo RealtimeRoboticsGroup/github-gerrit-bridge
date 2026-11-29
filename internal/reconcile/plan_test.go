@@ -236,6 +236,14 @@ func (w *world) apply(p *Plan) {
 		case UpdatePR:
 			pr := w.prs[a.PR]
 			u := a.Update
+			// As GitHub: no closed PR's base is changed, and none whose
+			// base is gone is reopened (team1868 #239).
+			if u.Base != nil && pr.State != "open" {
+				w.fail("retarget closed #%d", a.PR)
+			}
+			if u.State != nil && *u.State == "open" && pr.State != "open" && w.branch[pr.Base.Ref] == "" {
+				w.fail("reopen #%d on missing base %s", a.PR, pr.Base.Ref)
+			}
 			if u.Base != nil {
 				if w.stackOf(a.PR) != nil {
 					w.fail("retarget #%d while stacked", a.PR)
@@ -1891,5 +1899,34 @@ func TestFrozenNoteSaysWhoCanFixIt(t *testing.T) {
 		if got := frozenNote(s, tc.born, tc.parent); !strings.Contains(got, tc.says) || (tc.noStacks && strings.Contains(got, "stack")) {
 			t.Errorf("%+v: %q", tc, got)
 		}
+	}
+}
+
+// A frozen PR closed by its frozen base's deletion (team1868 #239) is
+// reopened on that base, recreated where it was, and moved next pass:
+// GitHub neither changes a closed PR's base nor reopens one whose base is
+// gone.
+func TestPRClosedByItsFrozenBasesDeletionIsReopened(t *testing.T) {
+	w := newWorld(t)
+	w.githubOwned = true
+	w.upload(1, "a1", "m0")
+	w.upload(2, "b1", "a1")
+	w.converge()
+	w.upload(1, "a2", "m0") // 2 on an outdated parent: frozen
+	w.converge()
+	frozen := "gerrit-base/" + cid(2)
+	w.checkBase(t, 2, frozen)
+	at := w.branch[frozen]
+	w.pr(2).Base.SHA = at
+	delete(w.branch, frozen) // deleted under it: GitHub closed it
+	w.pr(2).State = "closed"
+	w.upload(2, "b2", "a2") // on the current patch set again
+	w.converge()
+	if w.pr(2).State != "open" {
+		t.Fatalf("#%d left %s", w.pr(2).Number, w.pr(2).State)
+	}
+	w.checkBase(t, 2, "gerrit/"+cid(1))
+	if w.branch[frozen] != "" {
+		t.Errorf("frozen base %s left behind at %s", frozen, w.branch[frozen])
 	}
 }
