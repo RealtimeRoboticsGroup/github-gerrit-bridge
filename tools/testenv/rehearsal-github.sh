@@ -95,6 +95,7 @@ gh_pr() {
 # The clones, made on first use: GitHub as origin "github", Gerrit "gerrit".
 clone() {  # clone <dir> <github login> <gerrit user> <email>
   [[ -d "$1/.git" ]] && return
+  [[ -n "$4" ]] || { echo "setup: $1 needs cloning; set the commit address for $2 (BRIDGE_TEST_EMAIL or BRT_EMAIL)" >&2; exit 1; }
   git clone -q -c "credential.https://github.com.helper=" \
     -c "credential.https://github.com.helper=!f() { test \"\$1\" = get && echo username=x-access-token && echo password=\$(${GH} auth token --user $2); }; f" \
     -o github "https://github.com/${R}.git" "$1"
@@ -108,8 +109,11 @@ clone() {  # clone <dir> <github login> <gerrit user> <email>
     git config --add "credential.http://127.0.0.1:18080.helper" "!f() { test \"\$1\" = get && echo password=\$(cat ${CREDS}/$3.http-password); }; f" &&
     curl -sf -o .git/hooks/commit-msg "${G}/tools/hooks/commit-msg" && chmod +x .git/hooks/commit-msg)
 }
-clone "${ME_CLONE}" AustinSchuh AustinSchuh "$(git config user.email)"
-clone "${BRT_CLONE}" AustinSchuhBRT AustinSchuhBRT austin.schuh@bluerivertech.com
+# Commit addresses, only for a new clone, from the environment of
+# whoever runs this (the accounts' owner): BRIDGE_TEST_EMAIL
+# (AustinSchuh's) and BRT_EMAIL. Existing clones keep their own.
+clone "${ME_CLONE}" AustinSchuh AustinSchuh "${BRIDGE_TEST_EMAIL:-}"
+clone "${BRT_CLONE}" AustinSchuhBRT AustinSchuhBRT "${BRT_EMAIL:-}"
 
 echo "Rehearsal (GitHub owns ${R}) ${RUN}"
 

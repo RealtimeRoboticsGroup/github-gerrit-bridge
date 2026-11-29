@@ -13,6 +13,12 @@
 # rebuild and restart everything.
 set -euo pipefail
 
+# The test accounts' own settings, kept by their owner outside the repo
+# (BRIDGE_TEST_EMAIL: AustinSchuh's address; BRT_EMAIL: AustinSchuhBRT's).
+OWNER_ENV="${BRIDGE_TEST_OWNER_ENV:-${HOME}/tmp/bridge-test-owner.env}"
+# shellcheck source=/dev/null
+[[ -f "${OWNER_ENV}" ]] && . "${OWNER_ENV}"
+
 WS="$(cd "$(dirname "$0")/../.." && pwd)"
 TE="${HOME}/tmp/bridge-test"
 SITE="${HOME}/tmp/gerrit-test"
@@ -102,7 +108,7 @@ UNIT
 }
 
 unit bridge-test-gerrit "Bridge test instance: Gerrit" \
-  "${TE}/bin/testgerrit --replicate_project bridge-scratch --github_token_file ${TE}/github-token --github_deploy_key_file ${KEY} --github_known_hosts_file ${TE}/github-known-hosts --ci_user buildkite --buildkite_url http://127.0.0.1:18090 --github ${REPO} --github_bot ${BOT} --identity AustinSchuh=AustinSchuh --base_path /gerrit --github_login_jars ${HOME}/tmp/github-plugin --github_oauth_file ${TE}/github-oauth --github_webhook_user AustinSchuh --github_login_users AustinSchuh|trusted|admin|$(git -C "${WS}" config user.email),${SECOND}|${SECOND_EMAIL}${FOLLOW_FLAGS}" \
+  "${TE}/bin/testgerrit --replicate_project bridge-scratch --github_token_file ${TE}/github-token --github_deploy_key_file ${KEY} --github_known_hosts_file ${TE}/github-known-hosts --ci_user buildkite --buildkite_url http://127.0.0.1:18090 --github ${REPO} --github_bot ${BOT} --identity AustinSchuh=AustinSchuh --base_path /gerrit --github_login_jars ${HOME}/tmp/github-plugin --github_oauth_file ${TE}/github-oauth --github_webhook_user AustinSchuh --github_login_users AustinSchuh|trusted|admin|${BRIDGE_TEST_EMAIL:?set BRIDGE_TEST_EMAIL to the address of AustinSchuh in ~/tmp/bridge-test-owner.env},${SECOND}|${SECOND_EMAIL}${FOLLOW_FLAGS}" \
   "" "TimeoutStopSec=60"
 unit bridge-test-buildkite "Bridge test instance: fake Buildkite" \
   "${TE}/bin/fakebuildkite --duration 20s --gerrit_url http://127.0.0.1:18080/gerrit --gerrit_user buildkite --gerrit_password_file ${SITE}/ci/http-password" "" ""
