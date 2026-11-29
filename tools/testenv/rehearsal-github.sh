@@ -340,7 +340,7 @@ if [[ "${STACKS}" == true ]]; then
   stacked() { [[ "$(pr "${N7b}" .stack.size)" == 2 ]]; }
   wait_for "the bridge stacks them" stacked
 else
-  unstacked() { [[ "$(pr "${N7b}" .base.ref)" == "gh-${RUN}-7a" && "$(pr "${N7b}" .stack)" == null ]]; }
+  unstacked() { [[ "$(pr "${N7b}" .base.ref)" == "gh-${RUN}-7a" && -z "$(pr "${N7b}" '.stack // empty')" ]]; }
   wait_for "the top is based on the bottom's branch, in no stack (github.stacks false)" unstacked
 fi
 both_built() { check_run "$(pr "${N7a}" .head.sha)" build success && check_run "$(pr "${N7b}" .head.sha)" build success; }
@@ -400,7 +400,7 @@ else
   chained3() {
     [[ "$(pr "${N7A}" .base.ref)" == main && "$(pr "${N7B}" .base.ref)" == "$(pr "${N7A}" .head.ref)" &&
        "$(pr "${N7C}" .base.ref)" == "$(pr "${N7B}" .head.ref)" ]] || return 1
-    for n in "${N7A}" "${N7B}" "${N7C}"; do [[ "$(pr "$n" .stack)" == null ]] || return 1; done
+    for n in "${N7A}" "${N7B}" "${N7C}"; do [[ -z "$(pr "$n" '.stack // empty')" ]] || return 1; done
   }
   wait_for "each on the branch of the one below, in no stack (github.stacks false)" chained3
 fi
