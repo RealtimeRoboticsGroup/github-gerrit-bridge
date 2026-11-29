@@ -174,6 +174,8 @@ type ProjectConfig struct {
 	// GitHubWorkflow is ci.github_workflow: the GitHub Actions workflow
 	// the bridge may run on a PR's branch.
 	GitHubWorkflow string
+	// NoStacks is github.stacks false (docs/no-stacks.md).
+	NoStacks bool
 	// GerritURL, if set, is the Gerrit URL the bridge uses instead of the
 	// server's own (a front proxy), and ChecksURL where browsers fetch
 	// its Checks tab (under GerritURL's path, where GitHub owns).
@@ -226,6 +228,9 @@ github:
 	if a := c.UserApp; a != nil {
 		fmt.Fprintf(&b, "  user_app:\n    client_id: %s\n    client_secret_file: %s\n    public_url: %s\n    tokens_file: %s\n    key_file: %s\n",
 			a.ClientID, a.ClientSecretFile, a.PublicURL, a.TokensFile, a.KeyFile)
+	}
+	if c.NoStacks {
+		b.WriteString("  stacks: false\n")
 	}
 	if c.GitHubOwned {
 		b.WriteString("branch_owner: github\n")
@@ -379,9 +384,10 @@ func (s *Server) GrantRunAsTo(ctx context.Context, project, group string) error 
 // GrantGitHubOwned sets project up for a bridge that follows GitHub's
 // branches (design §3.1, setup checklist): on its refs/heads/*, the
 // bridge's group may push with force, forge author and committer, push
-// merge commits and abandon, and nobody may submit; and the bridge's
-// group has Maintain Server, for marking changes merged whose merge
-// commit lost its Change-Id. It is idempotent.
+// merge commits, abandon and rebase (on the uploader's behalf, for the
+// chain above a merge without stacks: docs/no-stacks.md), and nobody may
+// submit; and the bridge's group has Maintain Server, for marking
+// changes merged whose merge commit lost its Change-Id. It is idempotent.
 func (s *Server) GrantGitHubOwned(ctx context.Context, project, group string) error {
 	bridge, err := s.groupID(ctx, group)
 	if err != nil {
@@ -410,6 +416,7 @@ func (s *Server) GrantGitHubOwned(ctx context.Context, project, group string) er
 			"forgeCommitter": allow,
 			"pushMerge":      allow,
 			"abandon":        allow,
+			"rebase":         allow,
 			"submit":         map[string]any{"rules": map[string]any{"global:Registered-Users": map[string]any{"action": "BLOCK"}}},
 		}}},
 	}, nil)

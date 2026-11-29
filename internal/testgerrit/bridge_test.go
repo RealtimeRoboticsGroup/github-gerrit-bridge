@@ -19,7 +19,8 @@ func TestWriteProjectConfigGitHubOwned(t *testing.T) {
 		Account: GitHubOwnedAccount, Secrets: "p-",
 		Identity: map[string]string{"gh": "user"}, TokenUser: "bot",
 		GitHubOwned: true, GerritURL: "http://127.0.0.1:18079/gerrit", ChecksURL: "http://127.0.0.1:18079/gerrit/bridge-p",
-		UserApp: &UserApp{ClientID: "Iv1", ClientSecretFile: "/s", PublicURL: "http://127.0.0.1:18083", TokensFile: "/t", KeyFile: "/k"},
+		UserApp:  &UserApp{ClientID: "Iv1", ClientSecretFile: "/s", PublicURL: "http://127.0.0.1:18083", TokensFile: "/t", KeyFile: "/k"},
+		NoStacks: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -32,7 +33,7 @@ func TestWriteProjectConfigGitHubOwned(t *testing.T) {
 	if a := c.GitHub.UserApp; !c.GitHubOwned() || a == nil || a.TokensFile != "/t" || a.KeyFile != "/k" || a.ClientID != "Iv1" ||
 		a.ClientSecretFile != "/s" || a.PublicURL != "http://127.0.0.1:18083" || c.StatusListen != "127.0.0.1:18084" ||
 		c.Gerrit.URL != "http://127.0.0.1:18079/gerrit" || c.CI.ChecksURL != "http://127.0.0.1:18079/gerrit/bridge-p" ||
-		c.Gerrit.MirrorDir != filepath.Join(dir, "p-mirror.git") {
+		c.Gerrit.MirrorDir != filepath.Join(dir, "p-mirror.git") || c.GitHub.UseStacks() {
 		t.Errorf("config: %+v", c)
 	}
 	// Its own account and secrets, not the first bridge's (thirteenth

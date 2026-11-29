@@ -76,6 +76,7 @@ func run() error {
 	follow := flag.String("follow_project", "", "Also set up this project for a bridge where GitHub owns the branches (branch_owner: github, design §3.1), "+
 		"seeded from --follow_github's main, and write its bridge config <site>/bridge/<project>.yaml. Needs --github_token_file and --user_app_from.")
 	followGitHub := flag.String("follow_github", "", "GitHub owner/repo for --follow_project.")
+	stacks := flag.Bool("stacks", true, "Put relation chains in GitHub's native stacks in the generated bridge configs (false: github.stacks false, docs/no-stacks.md). Only a config written anew has it.")
 	followListen := flag.String("follow_listen", "127.0.0.1:18083", "Listen address of --follow_project's bridge.")
 	followStatus := flag.String("follow_status_listen", "127.0.0.1:18084", "Status page address of --follow_project's bridge (empty: none).")
 	front := flag.String("front_listen", "127.0.0.1:18079", "With --follow_project: serve Gerrit here too, behind a proxy that also forwards "+
@@ -163,7 +164,7 @@ func run() error {
 			fcfg, err := followProject(ctx, s, bridgeDir, followSetup{
 				project: *follow, repo: *followGitHub, listen: *followListen, statusListen: *followStatus,
 				tokenFile: *tokenFile, identity: *identity, bot: *bot, userAppFrom: *userAppFrom,
-				gerritURL: frontURL, checksURL: "http://" + *front + prefix,
+				gerritURL: frontURL, checksURL: "http://" + *front + prefix, noStacks: !*stacks,
 			})
 			if err != nil {
 				return err
@@ -289,6 +290,7 @@ func mirrorProject(ctx context.Context, s *testgerrit.Server, bridgeDir, project
 
 type followSetup struct {
 	project, repo, listen, statusListen, tokenFile, identity, bot, userAppFrom, gerritURL, checksURL string
+	noStacks                                                                                         bool
 }
 
 // followProject makes sure the GitHub-owned project exists, seeded from
@@ -372,7 +374,7 @@ func followProject(ctx context.Context, s *testgerrit.Server, bridgeDir string, 
 		File: f.project + ".yaml", Project: f.project, Owner: owner, Repo: name, Listen: f.listen, StatusListen: f.statusListen,
 		Account: testgerrit.GitHubOwnedAccount, Secrets: secrets,
 		Identity: ids, ImportCreatedAfter: time.Now(), ResyncInterval: 15 * time.Minute, TokenUser: f.bot,
-		GitHubOwned: true, GitHubWorkflow: "ci.yml", GerritURL: f.gerritURL, ChecksURL: f.checksURL,
+		GitHubOwned: true, GitHubWorkflow: "ci.yml", GerritURL: f.gerritURL, ChecksURL: f.checksURL, NoStacks: f.noStacks,
 		UserApp: &testgerrit.UserApp{
 			ClientID: app.ClientID, ClientSecretFile: app.ClientSecretFile, PublicURL: "http://" + f.listen,
 			TokensFile: filepath.Join(bridgeDir, f.project+"-user-tokens"), KeyFile: key,
