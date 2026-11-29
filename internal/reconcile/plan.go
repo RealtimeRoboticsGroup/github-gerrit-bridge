@@ -191,6 +191,19 @@ func (s *Snapshot) restackingOnto(pr *github.PullRequest, parent string, mirrore
 	return false
 }
 
+// onMerged reports whether parent is a patch set of a merged change.
+func (s *Snapshot) onMerged(parent string) bool {
+	for m, st := range s.State {
+		if ch := s.Changes[m]; st.State.Lifecycle != "MERGED" && (ch == nil || ch.Status != "MERGED") {
+			continue
+		}
+		if slices.ContainsFunc(st.Revisions, func(r state.Revision) bool { return r.GerritSHA == parent }) {
+			return true
+		}
+	}
+	return false
+}
+
 // isForkHead reports whether head is a branch in a fork. No PR can be
 // based on one, so a change above it gets a frozen base.
 func isForkHead(head string) bool {
@@ -555,6 +568,13 @@ func MakePlan(s *Snapshot) *Plan {
 			// alone: the climb rebases this one once it is through
 			// (docs/no-stacks.md), and its diff stays its own meanwhile.
 			d.Base = prFor[n].Base.Ref
+		case s.NoStacks && born && prFor[n] != nil && prFor[n].Base.Ref == s.Branch && s.onMerged(c.Parent):
+			// GitHub-born, on a patch set of a change since merged, and
+			// moved onto the branch by its author: nobody rebases it but
+			// them (their branch), who merge the branch in next, which the
+			// importer waits for (mergedBelowMissing). Left where they put
+			// it, not frozen back (docs/no-stacks.md).
+			d.Base = s.Branch
 		case s.GitHubOwned && !s.NoStacks && s.movedByGitHub(prFor[n], c.Parent):
 			// On a patch set of a change merged on GitHub (squashed, say),
 			// and its PR on that change's branch or moved by GitHub onto

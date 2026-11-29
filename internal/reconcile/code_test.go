@@ -5369,3 +5369,58 @@ func pushLeavesAbove(t *testing.T, refused bool, num map[int]int) {
 		}
 	}
 }
+
+// docs/no-stacks.md: with the PR below merged (squashed on GitHub), the
+// author moves their PR onto main and merges main in. A push before the
+// merge of main is not imported: its squash, on its merge base with main,
+// would take the merged change's old commits in as its own; gerrit/sync
+// says to merge main in. With main merged in, it is imported, its own
+// code alone.
+func TestPushOnAMergedChangeWaitsForItsMerge(t *testing.T) {
+	for _, mergedIn := range []bool{false, true} {
+		s, im, up, _, g, ids := gerritBornWorld(t, true)
+		ctx := context.Background()
+		// Change 1 (PR #10) merged on GitHub as its squash, and Gerrit
+		// followed.
+		squash := s.commit(s.ref("github.git", "refs/heads/main"), "one.txt", "1\n", "One (#10)\n\nChange-Id: "+ids[0]+"\n")
+		s.push("github.git", squash, "refs/heads/main")
+		s.push("gerrit.git", squash, "refs/heads/main")
+		c1 := s.changes[1]
+		c1.Status, c1.CurrentRevision = "MERGED", squash
+		c1.Revisions[squash] = gerrit.RevisionInfo{Number: 2, Ref: "refs/changes/09/1/2"}
+		s.push("gerrit.git", squash, "refs/changes/09/1/2")
+		st, _ := im.Store.Load(ctx, 1)
+		st.State.Lifecycle = "MERGED"
+		s.save(ctx, im.Store, 1, st)
+		s.pulls[10].State, s.pulls[10].Merged = "closed", true
+		// Its author moves PR #20 onto main and pushes a fix: with main
+		// merged in first, or not.
+		s.pulls[20].Base.Ref = "main"
+		top := g[1]
+		if mergedIn {
+			s.git("work", "checkout", "-q", "--detach", g[1])
+			s.git("work", "merge", "-q", "--no-edit", squash)
+			top = s.git("work", "rev-parse", "HEAD")
+		}
+		h := s.commit(top, "two.txt", "2 fixed\n", "Fix")
+		s.push("github.git", h, "refs/heads/gerrit/"+ids[1])
+		s.pulls[20].Head.SHA = h
+		s.webhookPush(im.Pushers, 20, "austin")
+		if err := im.Import(ctx, "main"); err != nil {
+			t.Fatal(err)
+		}
+		if !mergedIn {
+			if len(up.uploads) != 0 {
+				t.Errorf("not merged in: uploads %v, want none", up.uploads)
+			}
+			if sts := s.statuses[h]; len(sts) == 0 || !strings.Contains(sts[len(sts)-1].Description, "merge main into this branch") {
+				t.Errorf("not merged in: gerrit/sync %+v", sts)
+			}
+			continue
+		}
+		ps := s.changes[2].CurrentRevision
+		if len(up.uploads) != 1 || strings.Contains(s.git("m.git", "diff", "--name-only", ps+"^", ps), "one.txt") {
+			t.Errorf("merged in: uploads %v, diff %q: want one, of change 2's code alone", up.uploads, s.git("m.git", "diff", "--name-only", ps+"^", ps))
+		}
+	}
+}

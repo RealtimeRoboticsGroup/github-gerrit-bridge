@@ -1829,3 +1829,39 @@ func TestNoStacksNoWaitForGitHubsRestack(t *testing.T) {
 		}
 	}
 }
+
+// docs/no-stacks.md, with stacks off: a GitHub-born change on a patch set
+// of a change since merged, whose PR its author moved onto the branch
+// (to merge the branch in next), is left there, not frozen back on the
+// merged change's old commit. Left on the branch below, it is frozen, as
+// for any outdated parent. (With stacks, one on the branch is GitHub's
+// restack, kept there too: movedByGitHub.)
+func TestNoStacksAuthorMovedGitHubBornIsLeftOnTheBranch(t *testing.T) {
+	for _, tc := range []struct {
+		noStacks, moved, onMain bool
+	}{{true, true, true}, {true, false, false}, {false, true, true}} {
+		w := newWorld(t)
+		w.githubOwned, w.noStacks = true, tc.noStacks
+		w.upload(1, "a1", "m0")
+		w.converge()
+		// Change 2, GitHub-born, on change 1's patch set.
+		w.upload(2, "s2", "a1")
+		w.branch["feature"] = "h2"
+		w.parents["h2"] = []string{"a1"}
+		w.prs[50] = &github.PullRequest{Number: 50, State: "open", Head: github.Ref{Ref: "feature"}, Base: github.Ref{Ref: "gerrit/" + cid(1)}}
+		w.state[2] = &state.Change{State: state.ChangeState{PR: 50, Origin: "github", HeadBranch: "feature", Lifecycle: "NEW"},
+			Revisions: []state.Revision{{PatchSet: 1, GerritSHA: "s2", GitHubSHA: "h2"}}}
+		// Change 1 merges on GitHub, squashed.
+		w.parents["m1"] = []string{"m0"}
+		w.branch["main"], w.onMain["m1"], w.onGitHubMain["m1"] = "m1", true, true
+		w.gerrit[1].Status = "MERGED"
+		w.state[1].State.Lifecycle = "MERGED"
+		if tc.moved {
+			w.prs[50].Base.Ref = "main"
+		}
+		w.converge()
+		if onMain := w.prs[50].Base.Ref == "main"; onMain != tc.onMain {
+			t.Errorf("%+v: #50 based on %s", tc, w.prs[50].Base.Ref)
+		}
+	}
+}

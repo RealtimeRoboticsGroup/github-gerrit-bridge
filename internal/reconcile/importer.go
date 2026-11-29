@@ -672,6 +672,17 @@ func (im *Importer) importLayer(ctx context.Context, branch string, l *layer, do
 	if len(own) == 0 {
 		return nil, &syncError{state: "pending", msg: "No commits of its own yet"}
 	}
+	if later && parentHeads == nil {
+		// On the branch now (moved there by its author, the PR below it
+		// merged): imported only once it has that merge, else its squash
+		// on its merge base with the branch would take the merged change's
+		// old commits in as its own (docs/no-stacks.md).
+		if why, err := im.mergedBelowMissing(ctx, branch, st, h); err != nil {
+			return nil, err
+		} else if why != "" {
+			return nil, &syncError{state: "pending", msg: why}
+		}
+	}
 	// A stack's lower layers are counted in their own PRs.
 	if err := im.checkSize(ctx, h, gerritParent, parentTip); err != nil {
 		var se *syncError
@@ -1878,6 +1889,49 @@ func githubCredEnv(ctx context.Context, gh *github.Client) ([]string, error) {
 		return nil, err
 	}
 	return gitmirror.CredentialEnv("https://github.com", "x-access-token", tok), nil
+}
+
+// mergedBelowMissing says why head, pushed to the PR of the change st
+// (on branch), is not imported yet: its last imported patch set stands on
+// a patch set of a change since merged (on GitHub: squashed, so not that
+// commit), and head does not have the commit it merged as. Its author,
+// who moved the PR onto the branch, merges the branch in (or rebases on
+// it) to bring that in. "" if it has it, or stands on no merged change.
+func (im *Importer) mergedBelowMissing(ctx context.Context, branch string, st *state.Change, head string) (string, error) {
+	if len(st.Revisions) == 0 {
+		return "", nil
+	}
+	out, err := im.Mirror.Git(ctx, nil, "rev-parse", st.Revisions[len(st.Revisions)-1].GerritSHA+"^")
+	if err != nil {
+		return "", nil // not fetched: nothing known below
+	}
+	parent := strings.TrimSpace(string(out))
+	for _, m := range im.Store.ChangesOnBranch(branch) {
+		pst, err := im.Store.Load(ctx, m)
+		if err != nil {
+			return "", err
+		}
+		if m == st.State.Change || !slices.ContainsFunc(pst.Revisions, func(r state.Revision) bool { return r.GerritSHA == parent }) {
+			continue
+		}
+		ci, err := im.Gerrit.GetChange(ctx, m, "CURRENT_REVISION")
+		if err != nil {
+			return "", err
+		}
+		if ci.Status != "MERGED" || ci.CurrentRevision == "" {
+			return "", nil
+		}
+		_, err = im.Mirror.Git(ctx, nil, "merge-base", "--is-ancestor", ci.CurrentRevision, head)
+		var ge *gitmirror.Error
+		switch {
+		case err == nil:
+			return "", nil
+		case !errors.As(err, &ge) || ge.Stderr != "":
+			return "", err // not exit 1, "not an ancestor"
+		}
+		return fmt.Sprintf("The PR below this one merged: merge %s into this branch (or rebase it onto %s) to import it", branch, branch), nil
+	}
+	return "", nil
 }
 
 // logicalBase is the branch a PR on frozen base base belongs on: the head
