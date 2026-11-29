@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -175,9 +176,20 @@ func (w *world) apply(p *Plan) {
 		w.log = append(w.log, a.String())
 		switch a.Kind {
 		case PushBranches, DeleteBranches:
-			for name, ap := range a.Appends {
+			// As Code.makeAppends: a parent appended in the same push is
+			// the commit made for it (team1868 #238: the branch above a
+			// moved change came to hold that change's new head).
+			byRev := map[string]string{}
+			for _, name := range appendOrder(a.Appends) {
+				ap := a.Appends[name]
 				if w.branch[name] != ap.Lease {
 					w.fail("append lease on %s: have %q, lease %q", name, w.branch[name], ap.Lease)
+				}
+				if m, ok := byRev[ap.Onto]; ok {
+					ap.Onto = m
+				}
+				if m, ok := byRev[ap.Merge]; ok {
+					ap.Merge = m
 				}
 				sha := ap.Revision
 				if !ap.Force {
@@ -188,7 +200,7 @@ func (w *world) apply(p *Plan) {
 						w.parents[sha] = []string{ap.Onto, ap.Merge}
 					}
 				}
-				w.branch[name] = sha
+				w.branch[name], byRev[ap.Revision] = sha, sha
 				if w.state[ap.Change] == nil {
 					w.state[ap.Change] = &state.Change{}
 				}
@@ -287,6 +299,7 @@ func (w *world) apply(p *Plan) {
 			w.state[a.Change].State.ClosedNoticePosted = true
 			w.state[a.Change].State.Lifecycle = w.gerrit[a.Change].Status
 		}
+		w.noneMergedByAPush(a)
 	}
 	// Record state the way the applier does.
 	for n, st := range w.state {
@@ -310,6 +323,46 @@ func (w *world) apply(p *Plan) {
 			st.State.GerritMessageHash = hashString(title + "\x00" + body)
 		}
 		st.State.ClosedNoticePosted = false
+	}
+}
+
+// appendOrder is the appends' branches, each after those whose patch set
+// its commit stands on.
+func appendOrder(appends map[string]Append) []string {
+	revs := map[string]bool{}
+	for _, ap := range appends {
+		revs[ap.Revision] = true
+	}
+	var order []string
+	done := map[string]bool{}
+	for len(order) < len(appends) {
+		for _, name := range slices.Sorted(maps.Keys(appends)) {
+			ap := appends[name]
+			waits := func(parent string) bool {
+				return parent != "" && parent != ap.Revision && revs[parent] && !done[parent]
+			}
+			if slices.Contains(order, name) || waits(ap.Onto) || waits(ap.Merge) {
+				continue
+			}
+			order, done[ap.Revision] = append(order, name), true
+		}
+	}
+	return order
+}
+
+// noneMergedByAPush fails if, after a, an open PR's base other than the
+// target branch holds its head: GitHub shows such a PR merged, for good,
+// as it did team1868 #238 when the bridge pushed the branch below it in a
+// reordered chain before moving its base.
+func (w *world) noneMergedByAPush(a Action) {
+	w.t.Helper()
+	for _, n := range slices.Sorted(maps.Keys(w.prs)) {
+		pr := w.prs[n]
+		head, base := w.branch[pr.Head.Ref], w.branch[pr.Base.Ref]
+		if pr.State == "open" && !pr.Merged && pr.Base.Ref != "main" && head != "" && base != "" && w.isAncestor(head, base) {
+			w.t.Fatalf("after %v, GitHub shows #%d merged: its base %s (%s) holds its head %s (%s); log %v",
+				a, n, pr.Base.Ref, base, pr.Head.Ref, head, w.log)
+		}
 	}
 }
 
@@ -707,6 +760,44 @@ func TestReorder(t *testing.T) {
 		t.Errorf("stacks = %v", got)
 	}
 	w.checkBase(t, 2, "gerrit/"+cid(3))
+}
+
+// A change moved to the bottom of its chain (team1868 #238, change 62
+// under 38): its PR leaves the branch below it before that branch is
+// pushed with its head, else GitHub shows it merged there, for good. One
+// moved within the chain leaves for the target branch first, then goes
+// where it belongs (TestReorder). Either way the world fails a plan that
+// lets a PR's base hold its head (noneMergedByAPush).
+func TestReorderParksBeforeThePush(t *testing.T) {
+	for _, owned := range []bool{false, true} {
+		w := newWorld(t)
+		w.githubOwned = owned
+		w.upload(1, "a1", "m0")
+		w.upload(2, "b1", "a1")
+		w.upload(3, "c1", "b1")
+		w.converge()
+		w.log = nil
+		w.upload(2, "b2", "m0") // 2 <- 1 <- 3
+		w.upload(1, "a2", "b2")
+		w.upload(3, "c2", "a2")
+		w.converge()
+		if got := w.stacksAsChanges(); !reflect.DeepEqual(got, [][]int{{2, 1, 3}}) {
+			t.Errorf("owned %v: stacks = %v", owned, got)
+		}
+		w.checkBase(t, 2, "main")
+		w.checkBase(t, 1, "gerrit/"+cid(2))
+		if i := slices.IndexFunc(w.log, func(l string) bool { return strings.HasPrefix(l, "push ") }); i < 0 ||
+			!slices.ContainsFunc(w.log[:i], func(l string) bool {
+				return strings.HasPrefix(l, fmt.Sprintf("update-pr early change=2 pr=#%d base=main", w.pr(2).Number))
+			}) {
+			t.Errorf("owned %v: #2 not moved to main before the push: %v", owned, w.log)
+		}
+		// Change 3 moved off change 2's branch too, but stays above it:
+		// nothing to park.
+		if slices.ContainsFunc(w.log, func(l string) bool { return strings.HasPrefix(l, "update-pr early change=3") }) {
+			t.Errorf("owned %v: #3 parked, though change 2 is not above it: %v", owned, w.log)
+		}
+	}
 }
 
 func TestPrivateNeverMirrored(t *testing.T) {

@@ -5087,3 +5087,67 @@ func TestGerritBornPROpenedAsItsOwner(t *testing.T) {
 		}
 	})
 }
+
+// A PR parked before the push (parkBeforePush) that GitHub will not move
+// keeps its old base where it was: pushed, that branch would hold the
+// PR's head, and GitHub would show it merged there for good (team1868
+// #238). So does a branch whose appended commit stands on the held one;
+// the rest is pushed, and the changes left out wait. Likewise a park
+// left out because its change already was.
+func TestPushLeavesTheBaseOfAPRThatWouldNotPark(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		pushLeavesTheBase(t, before)
+	}
+}
+
+func pushLeavesTheBase(t *testing.T, refusedBefore bool) {
+	s := newSites(t)
+	ctx := context.Background()
+	c, _ := s.code(ctx)
+	m0 := s.commit("", "a.txt", "a\n", "base")
+	s.push("github.git", m0, "refs/heads/main")
+	s.push("gerrit.git", m0, "refs/heads/main")
+	a1 := s.commit(m0, "a.txt", "a1\n", "A")
+	s.push("github.git", a1, "refs/heads/gerrit/A")
+	b1 := s.commit(m0, "b.txt", "b\n", "B")
+	s.push("github.git", b1, "refs/heads/gerrit/B")
+	a2 := s.commit(m0, "a.txt", "a2\n", "A, moved")
+	c2 := s.commit(a2, "c.txt", "c\n", "C")
+	d2 := s.commit(m0, "d.txt", "d\n", "D")
+	for i, rev := range []string{a1, a2, c2, d2} {
+		s.push("gerrit.git", rev, fmt.Sprintf("refs/heads/tmp%d", i))
+	}
+	s.git("m.git", "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/gerrit/heads/*")
+	s.pr(20, "gerrit/B", b1, "gerrit/A", "bot")
+	s.refusePulls = map[int]bool{20: true}
+	skip := newSkips()
+	p := &Plan{
+		Desired: map[int]*Desired{1: {Change: 1, Head: "gerrit/A"}, 2: {Change: 2, Head: "gerrit/B"}, 3: {Change: 3, Head: "gerrit/C"}, 4: {Change: 4, Head: "gerrit/D"}},
+		Actions: []Action{
+			{Kind: UpdatePR, Change: 2, PR: 20, Update: &github.PullUpdate{Base: ptr("main")}, Early: true, Holds: "gerrit/A"},
+			{Kind: PushBranches, Refs: map[string]string{"gerrit/D": d2},
+				Leases: map[string]string{"gerrit/A": a1, "gerrit/C": "", "gerrit/D": ""},
+				Appends: map[string]Append{
+					"gerrit/A": {Change: 1, PatchSet: 2, Revision: a2, Onto: a1, Lease: a1},
+					"gerrit/C": {Change: 3, PatchSet: 1, Revision: c2, Onto: a2, Lease: ""},
+				}},
+		}}
+	if refusedBefore {
+		p.Actions = append([]Action{{Kind: UpdatePR, Change: 2, PR: 20, Update: &github.PullUpdate{Title: ptr("t")}}}, p.Actions...)
+	}
+	if err := c.apply(ctx, &Snapshot{Branch: "main", DefaultBranch: "main"}, p, skip); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ref("github.git", "refs/heads/gerrit/A"); got != a1 {
+		t.Errorf("refused before %v: gerrit/A = %s, want it left at %s", refusedBefore, short(got), short(a1))
+	}
+	if got := s.git("github.git", "for-each-ref", "refs/heads/gerrit/C"); got != "" {
+		t.Errorf("gerrit/C, on the held branch's commit, pushed: %s", short(got))
+	}
+	if got := s.ref("github.git", "refs/heads/gerrit/D"); got != d2 {
+		t.Errorf("gerrit/D = %s, want %s pushed", short(got), short(d2))
+	}
+	if !reflect.DeepEqual(skip.changes, map[int]bool{1: true, 2: true, 3: true}) {
+		t.Errorf("skip %v, want the changes left out", skip.changes)
+	}
+}

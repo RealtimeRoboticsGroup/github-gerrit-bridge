@@ -240,6 +240,11 @@ Behaviour that changes, on purpose:
   while the change is still open in Gerrit, and the change gets a new PR
   (nothing can reopen a merged one), so it and the PRs above it can reach
   the branch again.
+- **A chain reordered in Gerrit no longer gets a PR shown merged.** A PR
+  whose change is now below the change whose branch it was based on is
+  moved onto the target branch before that branch is pushed with its
+  head, then onto its new base. If GitHub will not move it, that branch
+  waits.
 - **A Gerrit reply posted on someone's behalf** (another account's
   Run-As, or a vote with Label-As): its message, its comments and any
   thread it resolves are posted on GitHub as the bridge, naming both

@@ -2334,11 +2334,23 @@ func (c *Code) githubEnv(ctx context.Context) ([]string, error) {
 // arrange PRs. Any other error stops it; the next reconcile re-plans from
 // whatever state that left.
 func (c *Code) apply(ctx context.Context, s *Snapshot, p *Plan, skip *skips) error {
+	held := map[string]bool{} // branches an early action left out failed for
 	for _, a := range p.Actions {
 		if a.Change != 0 && skip.changes[a.Change] {
+			if a.Holds != "" {
+				held[a.Holds] = true
+			}
 			continue
 		}
+		if a.Kind == PushBranches && len(held) > 0 {
+			if a = holdBack(p, a, held, skip); len(a.Refs) == 0 && len(a.Appends) == 0 {
+				continue
+			}
+		}
 		if err := c.applyOne(ctx, s, a); err != nil {
+			if a.Holds != "" {
+				held[a.Holds] = true
+			}
 			var fr *forkRefused
 			var or *ownerRefused
 			switch {
@@ -2371,6 +2383,52 @@ func (c *Code) apply(ctx context.Context, s *Snapshot, p *Plan, skip *skips) err
 		}
 	}
 	return nil
+}
+
+// holdBack is push without the branches in held, nor those whose
+// appended commits stand on theirs: a PR parked before the push
+// (parkBeforePush) was not, and GitHub would show it merged into its base
+// once that moved. The changes whose branches it leaves wait (skip).
+func holdBack(p *Plan, push Action, held map[string]bool, skip *skips) Action {
+	out := Action{Kind: PushBranches, Refs: map[string]string{}, Leases: map[string]string{}, Appends: map[string]Append{}}
+	left := map[string]bool{} // revisions of the appends left out
+	for name, ap := range push.Appends {
+		if held[name] {
+			left[ap.Revision] = true
+		}
+	}
+	for grew := true; grew; {
+		grew = false
+		for name, ap := range push.Appends {
+			if !left[ap.Revision] && (left[ap.Onto] || left[ap.Merge]) {
+				left[ap.Revision], held[name], grew = true, true, true
+			}
+		}
+	}
+	for name, ap := range push.Appends {
+		if held[name] {
+			skip.changes[ap.Change] = true
+			continue
+		}
+		out.Appends[name] = ap
+	}
+	for name, sha := range push.Refs {
+		if held[name] {
+			for n, d := range p.Desired {
+				if d.Head == name {
+					skip.changes[n] = true
+				}
+			}
+			continue
+		}
+		out.Refs[name] = sha
+	}
+	for name, lease := range push.Leases {
+		if !held[name] {
+			out.Leases[name] = lease
+		}
+	}
+	return out
 }
 
 // errTooMany is an action that waits: whoever caused it caused too many

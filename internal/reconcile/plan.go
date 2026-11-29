@@ -251,11 +251,19 @@ type Action struct {
 	Stack   int
 	PRs     []int
 	Comment string
+	// Early runs it before the branch pushes (parkBeforePush): a PR moved
+	// off a branch the push moves. Holds is that branch, for the push to
+	// leave if it fails.
+	Early bool
+	Holds string
 }
 
 func (a Action) String() string {
 	var b strings.Builder
 	b.WriteString(a.Kind.String())
+	if a.Early {
+		b.WriteString(" early")
+	}
 	if a.Change != 0 {
 		fmt.Fprintf(&b, " change=%d", a.Change)
 	}
@@ -745,6 +753,7 @@ func MakePlan(s *Snapshot) *Plan {
 	if len(push.Refs) > 0 || len(appends) > 0 {
 		p.Actions = append(p.Actions, push)
 	}
+	parked := p.parkBeforePush(s, push)
 
 	// Stacks. Each path of 2+ changes is a desired stack; a PR that does
 	// not exist yet is 0 and holds back stack edits that need it.
@@ -802,7 +811,10 @@ func MakePlan(s *Snapshot) *Plan {
 			continue
 		}
 		if i < 0 || claimed[i] || slices.ContainsFunc(nums, func(n int) bool { return retarget[n] }) {
-			p.Actions = append(p.Actions, Action{Kind: Unstack, Stack: st.Number})
+			// Before the push if a PR in it is parked then: GitHub
+			// refuses to change a stacked PR's base.
+			early := slices.ContainsFunc(nums, func(n int) bool { return parked[n] })
+			p.Actions = append(p.Actions, Action{Kind: Unstack, Stack: st.Number, Early: early})
 			continue
 		}
 		claimed[i] = true
@@ -883,8 +895,68 @@ func MakePlan(s *Snapshot) *Plan {
 		})
 	}
 
-	slices.SortStableFunc(p.Actions, func(a, b Action) int { return int(a.Kind) - int(b.Kind) })
+	slices.SortStableFunc(p.Actions, func(a, b Action) int {
+		if a.Early != b.Early {
+			return map[bool]int{true: -1, false: 1}[a.Early]
+		}
+		return int(a.Kind) - int(b.Kind)
+	})
 	return p
+}
+
+// below reports whether change n is now below the change whose branch is
+// branch, in the chain the plan makes: that branch, pushed, holds n's head.
+func (p *Plan) below(n int, branch string) bool {
+	d := p.Desired[n]
+	if d == nil {
+		return false
+	}
+	owner := map[string]int{}
+	for m, dm := range p.Desired {
+		owner[dm.Head] = m
+	}
+	seen := map[int]bool{}
+	for m, ok := owner[branch]; ok && !seen[m]; m, ok = owner[p.Desired[m].Base] {
+		if m == n {
+			return true
+		}
+		seen[m] = true
+	}
+	return false
+}
+
+// parkBeforePush moves each PR whose base changes off a branch push moves,
+// and which is now below that branch's change, onto the target branch
+// first: in a reordered chain, the branch below a
+// PR comes to hold its head, and GitHub then shows it merged there, for
+// good (team1868 #238: the bridge pushed change 38's branch, now above
+// change 62, while #238 was still based on it). The target branch holds
+// no open change's head. The PR's own base change, after the push, then
+// puts it where it goes; one going to the target branch just goes first.
+// It reports the PRs parked.
+func (p *Plan) parkBeforePush(s *Snapshot, push Action) map[int]bool {
+	parked := map[int]bool{}
+	var parks []Action
+	for i := range p.Actions {
+		a := &p.Actions[i]
+		pr := s.PRs[a.PR]
+		if a.Kind != UpdatePR || a.Update.Base == nil || pr == nil || pr.Base.Ref == s.Branch || pr.Base.Ref == *a.Update.Base {
+			continue
+		}
+		_, moved := push.Refs[pr.Base.Ref]
+		if _, appended := push.Appends[pr.Base.Ref]; !moved && !appended || !p.below(a.Change, pr.Base.Ref) {
+			continue
+		}
+		parked[a.PR] = true
+		if *a.Update.Base == s.Branch {
+			a.Early, a.Holds = true, pr.Base.Ref
+			continue
+		}
+		parks = append(parks, Action{Kind: UpdatePR, Change: a.Change, PR: a.PR, Update: &github.PullUpdate{Base: ptr(s.Branch)},
+			Early: true, Holds: pr.Base.Ref})
+	}
+	p.Actions = append(p.Actions, parks...)
+	return parked
 }
 
 // linearPaths splits the forest of changes (edges child -> parent) into
