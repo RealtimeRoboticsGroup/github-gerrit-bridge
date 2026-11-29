@@ -97,7 +97,7 @@ func TestRestackRebasesTheChainOnAMergedChange(t *testing.T) {
 // rebased is rebased then, once.
 func TestRestackHeldLayerAloneThenTheRest(t *testing.T) {
 	s, c, revs := restackSites(t)
-	c.Holds.Hold(2)
+	c.Holds.Hold(2, 1)
 	restackOnce(t, c)
 	if !slices.Equal(s.rebases, []string{"rebase 2 as bridge"}) || s.changes[3].CurrentRevision != revs[3] {
 		t.Fatalf("held: rebases %v, change 3 at %s: want change 2 alone, 3 left", s.rebases, short(s.changes[3].CurrentRevision))
@@ -121,7 +121,7 @@ func TestRestackHeldLayerAloneThenTheRest(t *testing.T) {
 func TestRestackLeavesAnOutdatedParentItDidNotRebase(t *testing.T) {
 	s, c, _ := restackSites(t)
 	ctx := context.Background()
-	c.Holds.Hold(2)
+	c.Holds.Hold(2, 1)
 	restackOnce(t, c)
 	c.Holds.Release(2)
 	st, _ := c.Store.Load(ctx, 2)
@@ -137,7 +137,7 @@ func TestRestackLeavesAnOutdatedParentItDidNotRebase(t *testing.T) {
 func TestRestackFinishesAfterARestart(t *testing.T) {
 	s, c, _ := restackSites(t)
 	ctx := context.Background()
-	c.Holds.Hold(2)
+	c.Holds.Hold(2, 1)
 	restackOnce(t, c)
 	if st, _ := c.Store.Load(ctx, 2); st.State.RestackedFrom == "" {
 		t.Fatal("the rebase alone was not recorded")

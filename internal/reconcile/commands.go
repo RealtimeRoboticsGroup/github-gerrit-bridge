@@ -171,6 +171,11 @@ type Commands struct {
 	// RunCI, if set, runs CI on a PR's branch (ci.github_workflow), for
 	// a head whose PR lags it (runCI).
 	RunCI func(ctx context.Context, branch string) error
+	// NoStacks: chains are in no GitHub stack (github.stacks false), so a
+	// /submit climbs one by its PRs' bases, and Holds (shared with Code)
+	// has the next layer rebased alone (docs/no-stacks.md).
+	NoStacks bool
+	Holds    *Holds
 
 	// memos is what the bridge remembers of the commands it has run, by
 	// comment: a /submit climbing a stack is run again and again.
@@ -499,10 +504,11 @@ const maxListedCommits = 250
 func (c *Commands) merge(ctx context.Context, n int, ic github.IssueComment, heads []state.Head, pr *github.PullRequest) (string, error) {
 	climbing := false
 	c.withMemo(ic, func(m *memo) { climbing = m.climbing })
-	if pr != nil && (climbing || pr.Stack != nil && pr.Stack.Position > 1) {
+	if pr != nil && (climbing || pr.Stack != nil && pr.Stack.Position > 1 || c.NoStacks && (isBridgeHead(pr.Base.Ref) || strings.HasPrefix(pr.Base.Ref, frozenPrefix))) {
 		// Above the bottom of a native stack (or above the merged PRs
-		// GitHub keeps there): the PRs below it are merged first, one at
-		// a time, as a Gerrit submit takes the changes below along.
+		// GitHub keeps there), or with stacks off on another of the
+		// bridge's PRs: the PRs below it are merged first, one at a time,
+		// as a Gerrit submit takes the changes below along.
 		return c.climb(ctx, n, ic, pr)
 	}
 	_, message, sha, st, reply := c.seen(ctx, n, ic, heads)

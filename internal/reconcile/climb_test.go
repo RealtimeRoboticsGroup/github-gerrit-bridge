@@ -469,3 +469,148 @@ func TestSubmitClimbWaitsForEveryCheckOnTheNewHead(t *testing.T) {
 		t.Errorf("%v, merges %+v, want #1 merged at gh3", err, m.calls)
 	}
 }
+
+// noStacksClimbEnv is climbEnv with stacks off (docs/no-stacks.md): #1
+// (change 5) is based on #9's branch (change 6), and neither is in a
+// stack.
+func noStacksClimbEnv(t *testing.T) (*Commands, *fakeGitHub, *fakeSubmitter, *fakeMerger) {
+	t.Helper()
+	c, h, sub, m := climbEnv(t)
+	c.NoStacks, c.Holds = true, &Holds{}
+	h.stack, h.stackPRs, h.pulls[9].Stack = nil, nil, nil
+	ctx := context.Background()
+	st, _ := c.Store.Load(ctx, 6)
+	st.State.HeadBranch = "gerrit/" + cid(6)
+	c.Store.Save(ctx, 6, st, "head")
+	return c, h, sub, m
+}
+
+// #9 merged; the bridge rebased change 5 alone (patch set 3 of kind, head
+// gh3 pushed) and moved #1 onto main.
+func rebasedAlone(c *Commands, h *fakeGitHub, sub *fakeSubmitter, kind string) {
+	merged := time.Date(2026, 1, 1, 23, 30, 0, 0, time.UTC)
+	h.pulls[9].State, h.pulls[9].Merged = "closed", true
+	h.base, h.head = "main", "gh3"
+	ctx := context.Background()
+	st, _ := c.Store.Load(ctx, 5)
+	st.Revisions = append(st.Revisions, state.Revision{PatchSet: 3, GerritSHA: "g3", GitHubSHA: "gh3", At: merged})
+	c.Store.Save(ctx, 5, st, "rebased")
+	ps := sub.patchSets[5][0]
+	sub.patchSets[5] = append(sub.patchSets[5], PatchSet{Number: 3, Rev: "g3", Kind: kind, Message: ps.Message})
+}
+
+// With stacks off, /submit on a PR based on another of the bridge's PRs
+// climbs the chain its bases make: the bottom first (not as stacked),
+// holding the next layer, which the bridge then rebases alone; then the
+// next, once rebased and built; then it lets go.
+func TestSubmitClimbsWithoutStacks(t *testing.T) {
+	c, h, sub, m := noStacksClimbEnv(t)
+	ctx := context.Background()
+	if err := c.Run(ctx, 5); !isLater(err) {
+		t.Fatalf("first run: %v, want it to wait for the next PR up", err)
+	}
+	if len(m.calls) != 1 || m.calls[0].SHA != "h9" || m.calls[0].Stacked {
+		t.Fatalf("merges %+v, want #9 alone, not as stacked", m.calls)
+	}
+	if !c.Holds.Held(5) || c.Holds.Held(6) {
+		t.Errorf("held: 5 %v, 6 %v; want the next layer, 5", c.Holds.Held(5), c.Holds.Held(6))
+	}
+	// #9 merged, #1 not yet rebased nor moved: it is the bottom now,
+	// waiting, on the merged PR's branch.
+	h.pulls[9].State, h.pulls[9].Merged = "closed", true
+	if err := c.Run(ctx, 5); !isLater(err) || len(m.calls) != 1 {
+		t.Fatalf("before the rebase: %v, merges %d, want it to wait", err, len(m.calls))
+	}
+	// The bridge rebased change 5 alone, onto #9's squash, and moved
+	// #1 onto main; its checks pass.
+	rebasedAlone(c, h, sub, "TRIVIAL_REBASE")
+	h.checkRuns = map[string][]github.CheckRun{"gh3": {{Name: "build", Status: "completed", Conclusion: "success"}}}
+	if err := c.Run(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.calls) != 2 || m.calls[1].SHA != "gh3" {
+		t.Fatalf("merges %+v", m.calls)
+	}
+	if c.Holds.Held(5) {
+		t.Error("still held once merged")
+	}
+}
+
+// A GitHub-born layer above the bottom is not the bridge's to rebase:
+// the climb stops before merging anything, and holds nothing.
+func TestSubmitClimbWithoutStacksStopsAtGitHubBorn(t *testing.T) {
+	c, h, _, m := noStacksClimbEnv(t)
+	ctx := context.Background()
+	st, _ := c.Store.Load(ctx, 5)
+	st.State.Origin = "github"
+	c.Store.Save(ctx, 5, st, "github-born")
+	if err := c.Run(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	last := h.ics[len(h.ics)-1].Body
+	if len(m.calls) != 0 || !strings.Contains(last, "came from GitHub") || c.Holds.Held(5) {
+		t.Errorf("merges %+v, reply %q, held %v", m.calls, last, c.Holds.Held(5))
+	}
+}
+
+// A layer on a frozen base stops the climb, saying to rebase it.
+func TestSubmitClimbWithoutStacksStopsAtAFrozenBase(t *testing.T) {
+	c, h, _, m := noStacksClimbEnv(t)
+	h.base = frozenPrefix + cid(5)
+	if err := c.Run(context.Background(), 5); err != nil {
+		t.Fatal(err)
+	}
+	if last := h.ics[len(h.ics)-1].Body; len(m.calls) != 0 || strings.Contains(last, "frozen base") == false {
+		t.Errorf("merges %+v, reply %q", m.calls, last)
+	}
+}
+
+// A stop after the bottom merged lets go of what it held: the bridge
+// rebases the rest.
+func TestSubmitClimbWithoutStacksLetsGoWhenStopped(t *testing.T) {
+	c, h, sub, m := noStacksClimbEnv(t)
+	ctx := context.Background()
+	if err := c.Run(ctx, 5); !isLater(err) || !c.Holds.Held(5) {
+		t.Fatalf("first run: %v, held %v", err, c.Holds.Held(5))
+	}
+	rebasedAlone(c, h, sub, "REWORK") // more than a rebase: the climb stops
+	if err := c.Run(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.calls) != 1 || c.Holds.Held(5) {
+		t.Errorf("merges %d, held %v: want stopped, let go", len(m.calls), c.Holds.Held(5))
+	}
+}
+
+// A merge GitHub refuses stops the climb, which lets go of what it held.
+func TestSubmitClimbWithoutStacksLetsGoWhenRefused(t *testing.T) {
+	c, h, _, m := noStacksClimbEnv(t)
+	m.err = &github.APIError{Status: 405, Message: "At least 1 approving review is required."}
+	if err := c.Run(context.Background(), 5); err != nil {
+		t.Fatal(err)
+	}
+	if last := h.ics[len(h.ics)-1].Body; !strings.Contains(last, "did not merge") || c.Holds.Held(5) {
+		t.Errorf("reply %q, held %v: want stopped, let go", last, c.Holds.Held(5))
+	}
+}
+
+// The chain is the bridge's PRs: a base that is no change's PR, or a PR
+// below closed unmerged, stops it, merging nothing.
+func TestSubmitClimbWithoutStacksOnlyOverOpenChanges(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set  func(*Commands, *fakeGitHub)
+		says string
+	}{
+		"not a change's": {func(c *Commands, h *fakeGitHub) { h.base = "gerrit/" + cid(77) }, "no open change's PR"},
+		"closed below":   {func(c *Commands, h *fakeGitHub) { h.pulls[9].State = "closed" }, "closed without being merged"},
+	} {
+		c, h, _, m := noStacksClimbEnv(t)
+		tc.set(c, h)
+		if err := c.Run(context.Background(), 5); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if last := h.ics[len(h.ics)-1].Body; len(m.calls) != 0 || !strings.Contains(last, tc.says) {
+			t.Errorf("%s: merges %+v, reply %q", name, m.calls, last)
+		}
+	}
+}

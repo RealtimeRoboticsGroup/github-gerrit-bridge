@@ -22,20 +22,20 @@ import (
 // (Code.restack) rebases the rest.
 type Holds struct {
 	mu   sync.Mutex
-	held map[int]bool
+	held map[int]int64 // change -> the /submit comment holding it
 }
 
-// Hold holds change n.
-func (h *Holds) Hold(n int) {
+// Hold holds change n for the /submit comment by.
+func (h *Holds) Hold(n int, by int64) {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.held == nil {
-		h.held = map[int]bool{}
+		h.held = map[int]int64{}
 	}
-	h.held[n] = true
+	h.held[n] = by
 }
 
 // Release lets go of change n.
@@ -46,6 +46,20 @@ func (h *Holds) Release(n int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.held, n)
+}
+
+// ReleaseAll lets go of every change the /submit comment by holds.
+func (h *Holds) ReleaseAll(by int64) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for n, b := range h.held {
+		if b == by {
+			delete(h.held, n)
+		}
+	}
 }
 
 // all is the changes held now.
@@ -69,7 +83,8 @@ func (h *Holds) Held(n int) bool {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.held[n]
+	_, ok := h.held[n]
+	return ok
 }
 
 // restack rebases in Gerrit what GitHub's restack moved when the bridge

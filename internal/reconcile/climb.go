@@ -3,6 +3,7 @@ package reconcile
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/AustinSchuh/github-gerrit-bridge/internal/github"
@@ -46,7 +47,10 @@ var unchangedKinds = map[string]bool{"TRIVIAL_REBASE": true, "NO_CHANGE": true}
 // Every layer is checked so on every attempt, so a change pushed to any
 // of them stops the climb before anything more is merged.
 func (c *Commands) climb(ctx context.Context, n int, ic github.IssueComment, top *github.PullRequest) (string, error) {
+	// Done or stopped, the climb lets go of what it holds (Holds): the
+	// bridge rebases the rest.
 	stop := func(format string, args ...any) (string, error) {
+		c.Holds.ReleaseAll(ic.ID)
 		return fmt.Sprintf("@%s: `/submit` stopped before merging this PR: ", ic.User.Login) + fmt.Sprintf(format, args...), nil
 	}
 	if age := c.now().Sub(ic.CreatedAt); age > maxCommandAge {
@@ -64,24 +68,35 @@ func (c *Commands) climb(ctx context.Context, n int, ic github.IssueComment, top
 	// this one (GitHub keeps the merged ones in it, at the bottom). With
 	// those below merged, GitHub may drop this one from the stack: it is
 	// then the only layer left.
-	stack := &github.Stack{PullRequests: []github.StackPR{{Number: top.Number}}}
-	if top.Stack != nil {
-		if stack, err = c.GitHub.GetStack(ctx, top.Stack.Number); err != nil {
-			return "", err
-		}
-	}
 	var layers []int
-	for _, p := range stack.PullRequests {
-		if p.MergedAt != nil {
-			continue
+	if c.NoStacks {
+		// No stacks (docs/no-stacks.md): the chain is the PRs' bases,
+		// down to the branch.
+		var why string
+		if layers, why, err = c.chainBelow(ctx, top, st.State.Branch); err != nil {
+			return "", err
+		} else if why != "" {
+			return stop("%s", why)
 		}
-		layers = append(layers, p.Number)
-		if p.Number == top.Number {
-			break
+	} else {
+		stack := &github.Stack{PullRequests: []github.StackPR{{Number: top.Number}}}
+		if top.Stack != nil {
+			if stack, err = c.GitHub.GetStack(ctx, top.Stack.Number); err != nil {
+				return "", err
+			}
 		}
-	}
-	if len(layers) == 0 || layers[len(layers)-1] != top.Number {
-		return stop("it is no longer in its stack. Look again, then post /submit again.")
+		for _, p := range stack.PullRequests {
+			if p.MergedAt != nil {
+				continue
+			}
+			layers = append(layers, p.Number)
+			if p.Number == top.Number {
+				break
+			}
+		}
+		if len(layers) == 0 || layers[len(layers)-1] != top.Number {
+			return stop("it is no longer in its stack. Look again, then post /submit again.")
+		}
 	}
 	type layer struct {
 		pr, n   int
@@ -116,6 +131,24 @@ func (c *Commands) climb(ctx context.Context, n int, ic github.IssueComment, top
 			return stop("#%d %s", num, why)
 		}
 		ls = append(ls, layer{pr: num, n: ln, st: lst, want: want, message: message, seenGH: seenGH})
+	}
+	release := func() { c.Holds.ReleaseAll(ic.ID) }
+	if c.NoStacks {
+		// The bridge rebases what is above a merge, and only Gerrit-born
+		// changes: a GitHub-born layer above the bottom would never move
+		// onto the branch (docs/no-stacks.md: Gerrit decides there).
+		for _, l := range ls[1:] {
+			if l.st.State.Origin == "github" {
+				return stop("#%d, below it, came from GitHub, and the bridge does not rebase it after a merge. Merge it first, or rebase it in Gerrit.", l.pr)
+			}
+		}
+		// The next layer is rebased alone after the bottom merges, and
+		// what is above it waits for the climb (Holds): each layer is
+		// rebased once, not after every merge. Held until the climb is
+		// through, merged or stopped.
+		if len(ls) > 1 {
+			c.Holds.Hold(ls[1].n, ic.ID)
+		}
 	}
 
 	// The bottom, once GitHub has it on the branch, at the head that is
@@ -211,15 +244,83 @@ func (c *Commands) climb(ctx context.Context, n int, ic github.IssueComment, top
 		if fail != "" && b.pr != top.Number {
 			fail += fmt.Sprintf("\n\n`/submit` stopped there, below this PR.")
 		}
+		if fail != "" {
+			release()
+		}
 		return fail, err
 	}
 	if b.pr != top.Number {
 		c.withMemo(ic, func(m *memo) { m.climbed[b.pr], m.climbing = true, true })
 		return wait("the next PR up")
 	}
+	release()
 	return fmt.Sprintf("@%s: merged on GitHub as you (%s), as %s, after the PRs below it. Gerrit shows change %d merged once it has the commit.",
 		ic.User.Login, map[string]string{"squash": "squashed", "merge": "with a merge commit"}[method], merged, n), nil
 }
+
+// chainBelow is the open PRs from the bottom of top's chain up to top, by
+// their bases (docs/no-stacks.md): each base the head branch of another
+// open change's PR, down to branch. A PR based on a merged one's branch
+// (the bridge has yet to move it, after its rebase) is the bottom. why
+// says why there is no chain to climb.
+func (c *Commands) chainBelow(ctx context.Context, top *github.PullRequest, branch string) (layers []int, why string, err error) {
+	layers = []int{top.Number}
+	pr := top
+	for range maxChain {
+		base := pr.Base.Ref
+		if base == branch {
+			return layers, "", nil
+		}
+		if strings.HasPrefix(base, frozenPrefix) {
+			return nil, fmt.Sprintf("#%d is on a frozen base (`%s`), the change below it having moved on in Gerrit. Rebase it in Gerrit.", pr.Number, forGitHub(base)), nil
+		}
+		n, err := c.changeForHead(ctx, branch, base)
+		if err != nil {
+			return nil, "", err
+		}
+		if n == 0 {
+			return nil, fmt.Sprintf("#%d is based on `%s`, which is no open change's PR. Merge that first.", pr.Number, forGitHub(base)), nil
+		}
+		st, err := c.Store.Load(ctx, n)
+		if err != nil {
+			return nil, "", err
+		}
+		below, err := c.GitHub.GetPull(ctx, st.State.PR)
+		if err != nil {
+			return nil, "", err
+		}
+		if below.Merged {
+			return layers, "", nil
+		}
+		// One closed unmerged stops the climb as a layer.
+		layers = append([]int{below.Number}, layers...)
+		pr = below
+	}
+	return nil, fmt.Sprintf("its chain is more than %d PRs long.", maxChain), nil
+}
+
+// maxChain bounds the chains /submit climbs.
+const maxChain = 50
+
+// changeForHead is the change on branch whose PR's head branch is head,
+// 0 if none: its PR, whatever its state (merged, say), the change open
+// when last recorded.
+func (c *Commands) changeForHead(ctx context.Context, branch, head string) (int, error) {
+	for _, n := range c.Store.ChangesOnBranch(branch) {
+		st, err := c.Store.Load(ctx, n)
+		if err != nil {
+			return 0, err
+		}
+		if st.State.HeadBranch == head && st.State.PR != 0 {
+			return n, nil
+		}
+	}
+	return 0, nil
+}
+
+// isBridgeHead reports whether ref is a branch the bridge pushes a
+// change's PR to.
+func isBridgeHead(ref string) bool { return strings.HasPrefix(ref, headPrefix) }
 
 // layerSeen checks that change n (state st) is still at code a /submit
 // written at at saw: why says what changed if not. want is the PR head
