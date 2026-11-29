@@ -367,13 +367,15 @@ if [[ "${STACKS}" == true ]]; then
   TIMEOUT=2400 wait_for "GitHub rebases the top, and it builds again" built7b
 else
   # Nobody restacks a GitHub-born layer (docs/no-stacks.md: its branch
-  # is its author's, and Gerrit decides): it is rebased in Gerrit, as
-  # anyone would, which the bridge appends to the author's branch.
+  # is its author's): its author moves the PR onto main and merges main
+  # in, GitHub's "Update branch", as on GitHub without stacks.
   sleep 30
   check "the top is left where it was (the bridge does not rebase a GitHub-born change)" test "$(pr "${N7b}" .head.sha)" == "${OLD7b}"
-  gerrit_as AustinSchuh POST "changes/${C7b}/rebase" '{}' >/dev/null
-  wait_for "rebased in Gerrit, the top is based on main" on_main
-  wait_for "and it builds again" built7b
+  brt api -X PATCH "repos/${R}/pulls/${N7b}" -f base=main --silent
+  brt api -X PUT "repos/${R}/pulls/${N7b}/update-branch" --silent
+  wait_for "moved onto main by its author, it stays there" on_main
+  wait_for "with main merged in, it is imported and builds again" built7b
+  wait_for "its change is on main's merge now" has_message "${C7b}" "Uploaded patch set 2"
 fi
 read_it
 me api "repos/${R}/issues/${N7b}/comments" -f body="/submit" --silent
