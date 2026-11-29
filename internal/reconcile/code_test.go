@@ -5424,3 +5424,46 @@ func TestPushOnAMergedChangeWaitsForItsMerge(t *testing.T) {
 		}
 	}
 }
+
+// A frozen base a PR is still on is not deleted when the move off it
+// failed: GitHub closes a PR whose base is deleted (team1868 #239, its
+// move refused and its frozen base deleted under it in the same pass).
+// Once the move is made, it is; a merged PR's branch always is (GitHub
+// moves the PRs on it).
+func TestFrozenBaseIsKeptWhileAPRIsStillOnIt(t *testing.T) {
+	for _, refused := range []bool{true, false} {
+		s := newSites(t)
+		ctx := context.Background()
+		c, _ := s.code(ctx)
+		m0 := s.commit("", "a.txt", "a\n", "base")
+		s.push("gerrit.git", m0, "refs/heads/main")
+		s.push("github.git", m0, "refs/heads/main")
+		frozen, merged := "gerrit-base/"+cid(2), "gerrit/"+cid(1)
+		s.push("github.git", m0, "refs/heads/"+frozen)
+		s.push("github.git", m0, "refs/heads/"+merged)
+		s.pr(10, "gerrit/"+cid(2), m0, frozen, "bot")
+		s.pr(11, "gerrit/"+cid(3), m0, merged, "bot")
+		if refused {
+			s.refusePulls = map[int]bool{10: true}
+		}
+		// As read, before this pass: not GitHub's PRs as the pass moves them.
+		pr10, pr11 := *s.pulls[10], *s.pulls[11]
+		snap := &Snapshot{Branch: "main", DefaultBranch: "main", PRs: map[int]*github.PullRequest{10: &pr10, 11: &pr11}}
+		p := &Plan{Actions: []Action{
+			{Kind: UpdatePR, Change: 2, PR: 10, Update: &github.PullUpdate{Base: ptr("gerrit/" + cid(1))}},
+			{Kind: DeleteBranches, Refs: map[string]string{frozen: "", merged: ""}, Leases: map[string]string{frozen: m0, merged: m0}},
+		}}
+		if err := c.apply(ctx, snap, p, newSkips()); err != nil {
+			t.Fatal(err)
+		}
+		has := func(b string) bool {
+			return s.gitOut("github.git", "rev-parse", "--verify", "-q", "refs/heads/"+b) != ""
+		}
+		if has(frozen) != refused {
+			t.Errorf("move refused %v: frozen base kept %v", refused, has(frozen))
+		}
+		if has(merged) {
+			t.Errorf("move refused %v: the merged PR's branch was kept", refused)
+		}
+	}
+}

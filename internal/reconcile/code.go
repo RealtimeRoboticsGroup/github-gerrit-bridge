@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -2382,6 +2383,7 @@ func (c *Code) githubEnv(ctx context.Context) ([]string, error) {
 // whatever state that left.
 func (c *Code) apply(ctx context.Context, s *Snapshot, p *Plan, skip *skips) error {
 	held := map[string]bool{} // branches an early action left out failed for
+	moved := map[int]bool{}   // PRs moved off their base, or closed, this pass
 	for _, a := range p.Actions {
 		if a.Change != 0 && skip.changes[a.Change] {
 			if a.Holds != "" {
@@ -2391,6 +2393,11 @@ func (c *Code) apply(ctx context.Context, s *Snapshot, p *Plan, skip *skips) err
 		}
 		if a.Kind == PushBranches && len(held) > 0 {
 			if a = holdBack(p, a, held, skip); len(a.Refs) == 0 && len(a.Appends) == 0 {
+				continue
+			}
+		}
+		if a.Kind == DeleteBranches {
+			if a = keepUsedBases(s, a, moved); len(a.Refs) == 0 {
 				continue
 			}
 		}
@@ -2428,8 +2435,31 @@ func (c *Code) apply(ctx context.Context, s *Snapshot, p *Plan, skip *skips) err
 			}
 			return fmt.Errorf("%s: %w", a, err)
 		}
+		if (a.Kind == UpdatePR && a.Update.Base != nil) || a.Kind == ClosePR {
+			moved[a.PR] = true
+		}
 	}
 	return nil
+}
+
+// keepUsedBases is del without the frozen bases an open PR is still on,
+// as read, that no action of this pass moved it off: the plan deletes a
+// frozen base its PR is to leave, and GitHub closes a PR whose base is
+// deleted. A move GitHub refused (the change left out) left the PR on it
+// (team1868 #239, closed so). A merged PR's branch is still deleted:
+// GitHub moves the PRs on it onto its base.
+func keepUsedBases(s *Snapshot, del Action, moved map[int]bool) Action {
+	out := Action{Kind: DeleteBranches, Refs: map[string]string{}, Leases: map[string]string{}}
+	for name, sha := range del.Refs {
+		_, frozen := frozenFor(name, s.Branch, s.DefaultBranch)
+		used := frozen && slices.ContainsFunc(slices.Collect(maps.Values(s.PRs)), func(pr *github.PullRequest) bool {
+			return pr.State == "open" && pr.Base.Ref == name && !moved[pr.Number]
+		})
+		if !used {
+			out.Refs[name], out.Leases[name] = sha, del.Leases[name]
+		}
+	}
+	return out
 }
 
 // holdBack is push without the branches in held, nor those whose
