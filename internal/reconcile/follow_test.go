@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1742,5 +1743,63 @@ func TestMergeElsewhereAsAMergerGerritRefuses(t *testing.T) {
 	mirrorStates(t, c, false)
 	if got := s.changes[1].Status; got == "ABANDONED" {
 		t.Error("someone else's merge of a stranger's bridge-owned change abandoned it")
+	}
+}
+
+// An import pass reads what GitHub protects, and Gerrit's branches, once,
+// not once for each open PR's branch: two GitHub calls and one Gerrit
+// call per PR on every reconcile had a repository with 97 open PRs taking
+// minutes a reconcile (2026-11-29), past the rehearsals' timeouts.
+func TestImportReadsProtectionOnceAPass(t *testing.T) {
+	s, im, up, m1, _, _ := gerritBornWorld(t, false)
+	ctx := context.Background()
+	im.GitHubOwned = true
+	im.Publishable = func(context.Context, int) (bool, bool) { return true, true }
+	s.protected = map[string]bool{"production": true}
+	s.ruled = map[string]bool{"release-1": true}
+	for i, b := range []string{"production", "release-1", "feature", "other", "third"} {
+		h := s.commit(m1, b+".txt", "v2\n", "Deploy "+b)
+		s.push("github.git", h, "refs/heads/"+b)
+		s.pr(77+i, b, h, "main", "austin")
+		s.pushed("o/r", "refs/heads/"+b, h, "austin")
+	}
+	if err := im.Import(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	reads := maps.Clone(s.protectionReads)
+	s.mu.Unlock()
+	if want := map[string]int{"branches": 1, "rulesets": 1, "gerrit branches": 1}; !maps.Equal(reads, want) {
+		t.Errorf("reads %v, want %v", reads, want)
+	}
+	// And decides as before: all but production's and release-1's.
+	if len(up.uploads) != 3 {
+		t.Errorf("uploads %v, want feature's, other's and third's", up.uploads)
+	}
+}
+
+// A PR from a branch Gerrit has (stable, not the default one) is not
+// imported: the bridge would push Gerrit's patch sets to a branch
+// replication owns. Gerrit's branches are read once a pass, by name
+// (refs/heads/ dropped), and decide as BranchExists did.
+func TestPRFromABranchGerritHasIsNotImported(t *testing.T) {
+	s, im, up, m1, _, _ := gerritBornWorld(t, false)
+	ctx := context.Background()
+	im.GitHubOwned = true
+	im.Publishable = func(context.Context, int) (bool, bool) { return true, true }
+	for i, b := range []string{"stable", "feature"} {
+		h := s.commit(m1, b+".txt", "v2\n", "Deploy "+b)
+		s.push("github.git", h, "refs/heads/"+b)
+		if b == "stable" {
+			s.push("gerrit.git", h, "refs/heads/stable")
+		}
+		s.pr(77+i, b, h, "main", "austin")
+		s.pushed("o/r", "refs/heads/"+b, h, "austin")
+	}
+	if err := im.Import(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if len(up.uploads) != 1 || !strings.Contains(s.gitOut("m.git", "show", "--name-only", "--format=", strings.Fields(up.uploads[0])[1]), "feature.txt") {
+		t.Errorf("uploads %v, want only feature's", up.uploads)
 	}
 }

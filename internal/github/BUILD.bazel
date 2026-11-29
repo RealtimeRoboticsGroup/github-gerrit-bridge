@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "client.go",
         "graphql.go",
+        "protection.go",
         "pulls.go",
         "reviews.go",
         "stacks.go",
@@ -22,6 +23,7 @@ go_test(
     srcs = [
         "client_test.go",
         "edits_test.go",
+        "protection_test.go",
         "userauth_test.go",
         "webhook_test.go",
     ],

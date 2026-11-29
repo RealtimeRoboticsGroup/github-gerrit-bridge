@@ -79,6 +79,10 @@ type sites struct {
 	refuseReview map[int]int
 	// failBranches makes Gerrit's branch lookups fail.
 	failBranches bool
+	// protectionReads counts the reads of what is protected or Gerrit's,
+	// by endpoint: one per branch ("branch", "rules", "gerrit branch"),
+	// or all at once ("branches", "rulesets", "gerrit branches").
+	protectionReads map[string]int
 	// refusePulls makes edits of these PRs fail as GitHub's validation.
 	refusePulls map[int]bool
 	// actionMsgs is the message of each change's last abandon or restore.
@@ -94,7 +98,7 @@ func newSites(t *testing.T) *sites {
 	s := &sites{t: t, dir: t.TempDir(),
 		changes: map[int]*gerrit.ChangeInfo{}, may: map[int][]string{}, activity: map[int]github.PRActivity{}, accounts: map[string]gerrit.AccountInfo{},
 		together: map[int][]int{}, pulls: map[int]*github.PullRequest{}, events: map[int][]github.IssueEvent{},
-		comments: map[int][]string{}, statuses: map[string][]github.Status{},
+		comments: map[int][]string{}, statuses: map[string][]github.Status{}, protectionReads: map[string]int{},
 		clock: time.Date(2026, 10, 18, 0, 0, 0, 0, time.UTC)}
 	for _, r := range []string{"gerrit.git", "github.git"} {
 		s.git("", "init", "-q", "--bare", "-b", "main", filepath.Join(s.dir, r))
@@ -142,15 +146,88 @@ func newSites(t *testing.T) *sites {
 	mux.HandleFunc("GET /repos/o/r/branches/{b...}", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		s.protectionReads["branch"]++
 		if s.unreadable[r.PathValue("b")] {
 			http.Error(w, `{"message":"Resource not accessible by integration"}`, http.StatusForbidden)
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"name": r.PathValue("b"), "protected": s.protected[r.PathValue("b")]})
 	})
+	// What GitHub protects, all at once (github.BranchProtections): the
+	// protected branches, and each ruled branch as a ruleset naming it.
+	// Rulesets go unreadable with any branch's protection.
+	mux.HandleFunc("GET /repos/o/r/branches", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.protectionReads["branches"]++
+		out := []map[string]any{}
+		for _, b := range sortedStringKeys(s.protected) {
+			if s.protected[b] && r.URL.Query().Get("protected") == "true" {
+				out = append(out, map[string]any{"name": b, "protected": true})
+			}
+		}
+		json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("GET /repos/o/r", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"default_branch": "main"})
+	})
+	ruled := func() []string {
+		var out []string
+		for _, b := range sortedStringKeys(s.ruled) {
+			if s.ruled[b] {
+				out = append(out, b)
+			}
+		}
+		return out
+	}
+	mux.HandleFunc("GET /repos/o/r/rulesets", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.protectionReads["rulesets"]++
+		if len(s.unreadable) > 0 {
+			http.Error(w, `{"message":"Resource not accessible by integration"}`, http.StatusForbidden)
+			return
+		}
+		out := []map[string]any{}
+		for i := range ruled() {
+			out = append(out, map[string]any{"id": i + 1, "target": "branch", "enforcement": "active"})
+		}
+		json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("GET /repos/o/r/rulesets/{id}", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		i, _ := strconv.Atoi(r.PathValue("id"))
+		bs := ruled()
+		if i < 1 || i > len(bs) {
+			http.NotFound(w, r)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"target": "branch", "enforcement": "active",
+			"rules":      []map[string]string{{"type": "pull_request"}},
+			"conditions": map[string]any{"ref_name": map[string]any{"include": []string{"refs/heads/" + bs[i-1]}, "exclude": []string{}}},
+		})
+	})
+	mux.HandleFunc("GET /a/projects/{p}/branches/{$}", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.protectionReads["gerrit branches"]++
+		s.mu.Unlock()
+		if s.failBranches {
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
+		out, _ := exec.Command("git", "-C", filepath.Join(s.dir, "gerrit.git"), "for-each-ref", "--format=%(refname)", "refs/heads/").Output()
+		bs := []map[string]string{}
+		for _, ref := range strings.Fields(string(out)) {
+			bs = append(bs, map[string]string{"ref": ref})
+		}
+		s.json(w, bs, true)
+	})
 	mux.HandleFunc("GET /repos/o/r/rules/branches/{b...}", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		s.protectionReads["rules"]++
 		rules := []map[string]string{}
 		if s.ruled[r.PathValue("b")] {
 			rules = append(rules, map[string]string{"type": "pull_request"})
@@ -378,6 +455,9 @@ func (s *sites) gerritStatus(n int, status, author string) {
 
 // branch answers whether gerrit.git has the branch.
 func (s *sites) branch(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.protectionReads["gerrit branch"]++
+	s.mu.Unlock()
 	if s.failBranches {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return

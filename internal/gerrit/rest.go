@@ -674,3 +674,22 @@ func (c *Client) BranchExists(ctx context.Context, project, branch string) (bool
 	}
 	return err == nil, err
 }
+
+// Branches is the project's branches (their names, without refs/heads/),
+// in one call: an import pass asks it of every open PR's branch, where
+// BranchExists was one call each.
+func (c *Client) Branches(ctx context.Context, project string) (map[string]bool, error) {
+	var bs []struct {
+		Ref string `json:"ref"`
+	}
+	if err := c.Do(ctx, http.MethodGet, "projects/"+url.PathEscape(project)+"/branches/", nil, &bs); err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for _, b := range bs {
+		if name, ok := strings.CutPrefix(b.Ref, "refs/heads/"); ok {
+			out[name] = true
+		}
+	}
+	return out, nil
+}

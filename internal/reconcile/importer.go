@@ -263,6 +263,10 @@ func (im *Importer) Import(ctx context.Context, branch string) error {
 		}
 	}
 	byHead := map[string]*github.PullRequest{}
+	// Gerrit's branches and what GitHub protects, read once for this pass
+	// (when a PR's branch is first asked about), not once per open PR.
+	var gerritBranches map[string]bool
+	var protections *github.Protections
 	for i := range prs {
 		pr := &prs[i]
 		if !fullSHA.MatchString(pr.Head.SHA) || !safeHeadRef(pr.Head.Ref) {
@@ -300,10 +304,13 @@ func (im *Importer) Import(ctx context.Context, branch string) error {
 			// accept a branch Gerrit owns (replicated from Gerrit).
 			owned := key == im.DefaultBranch
 			if !owned {
-				var err error
-				if owned, err = im.Gerrit.BranchExists(ctx, im.Project, key); err != nil {
-					return err
+				if gerritBranches == nil {
+					var err error
+					if gerritBranches, err = im.Gerrit.Branches(ctx, im.Project); err != nil {
+						return err
+					}
 				}
+				owned = gerritBranches[key]
 			}
 			if owned {
 				// Not said on the PR's head, which is that branch's tip, for
@@ -317,9 +324,18 @@ func (im *Importer) Import(ctx context.Context, branch string) error {
 				// release) would get Gerrit's patch sets pushed by the
 				// bot, past rules its pushers cannot pass (sixteenth
 				// review).
-				protected, err := im.GitHub.BranchProtected(ctx, key)
-				if err != nil {
-					return err
+				if protections == nil {
+					var err error
+					if protections, err = im.GitHub.BranchProtections(ctx); err != nil {
+						return err
+					}
+				}
+				protected, sure := protections.Protected(key)
+				if !sure {
+					var err error
+					if protected, err = im.GitHub.BranchProtected(ctx, key); err != nil {
+						return err
+					}
 				}
 				if protected {
 					im.Logger.Info("not importing a PR from a branch GitHub protects", "pr", pr.Number, "branch", key)
