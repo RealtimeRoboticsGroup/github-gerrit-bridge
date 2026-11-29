@@ -31,13 +31,16 @@ for id in $(second api user/repository_invitations --jq ".[] | select(.repositor
 done
 
 # CI: two checks, so the Checks tab shows which one failed. "build" fails
-# on any file containing CI-MUST-FAIL; "lint" always passes.
+# on any file containing CI-MUST-FAIL; "lint" always passes. The bridge
+# runs it (workflow_dispatch, ci.github_workflow) on a PR's branch when
+# GitHub lags its own run there. A repository made before that trigger
+# gets it by a PR (main takes no direct pushes); the NOTE says so.
 WF=.github/workflows/ci.yml
 if ! me api "repos/${REPO}/contents/${WF}" --silent 2>/dev/null; then
   second api -X PUT "repos/${REPO}/contents/${WF}" -f message="CI for the bridge's test instance" \
     -f content="$(base64 -w0 <<'YAML'
 name: CI
-on: [pull_request, push]
+on: [pull_request, push, workflow_dispatch]
 permissions:
   contents: read
 jobs:
@@ -58,6 +61,8 @@ jobs:
       - run: echo linted
 YAML
 )" --silent
+elif [[ "$(me api "repos/${REPO}/contents/${WF}" --jq .content | base64 -d)" != *workflow_dispatch* ]]; then
+  echo "NOTE: ${REPO}'s ${WF} has no workflow_dispatch trigger: the bridge cannot run CI when GitHub lags (add it by a PR)" >&2
 fi
 
 # GitHub gates merges: one approval and the build. Admins (AustinSchuh)

@@ -3,6 +3,7 @@ package reconcile
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -250,6 +251,197 @@ func TestCommandMemosAreForgotten(t *testing.T) {
 	}
 	if m := c.memos[2]; m == nil || !m.reacted {
 		t.Error("a recent command is forgotten")
+	}
+}
+
+// laggingEnv is climbEnv with #9 merged, and GitHub's PR #1 lagging its
+// branch: moved onto main, but showing its old head (sha2), its
+// mergeability unknown, while its branch is at GitHub's rebase (x).
+func laggingEnv(t *testing.T) (*Commands, *fakeGitHub, *fakeSubmitter, *fakeMerger, *[]Key, string) {
+	c, h, sub, m := climbEnv(t)
+	if err := c.Run(context.Background(), 5); !isLater(err) || len(m.calls) != 1 {
+		t.Fatalf("%v, merges %d", err, len(m.calls))
+	}
+	merged := time.Date(2026, 1, 1, 23, 30, 0, 0, time.UTC)
+	h.pulls[9].State, h.pulls[9].Merged = "closed", true
+	h.stackPRs[0].MergedAt, h.stackPRs[0].State = &merged, "closed"
+	h.base, h.mergeable = "main", "unknown"
+	x := strings.Repeat("e", 40)
+	h.checkRuns = map[string][]github.CheckRun{"sha2": {{Name: "build", Status: "completed", Conclusion: "success"}}}
+	var kicks []Key
+	c.Hints, c.Kick = &HeadHints{}, func(k Key) { kicks = append(kicks, k) }
+	return c, h, sub, m, &kicks, x
+}
+
+// importRebase is GitHub's rebase x of #1 imported as patch set 3, a pure
+// rebase.
+func importRebase(c *Commands, sub *fakeSubmitter, x string) {
+	ctx := context.Background()
+	st, _ := c.Store.Load(ctx, 5)
+	st.Revisions = append(st.Revisions, state.Revision{PatchSet: 3, GerritSHA: "g3", GitHubSHA: x, At: time.Date(2026, 1, 1, 23, 31, 0, 0, time.UTC)})
+	c.Store.Save(ctx, 5, st, "import")
+	sub.patchSets[5] = append(sub.patchSets[5], PatchSet{Number: 3, Rev: "g3", Kind: "TRIVIAL_REBASE", Message: sub.patchSets[5][0].Message})
+}
+
+// A PR GitHub's reads lag (its branch moved, the PR not): after
+// climbLag the /submit asks the importer to look at its branch, and for
+// a sync; once the importer found it moved and imported its head, and
+// its checks (the ones the head before had) pass, it merges there,
+// without waiting for GitHub's PR.
+func TestSubmitClimbLooksPastALaggingPR(t *testing.T) {
+	c, h, sub, m, kicks, x := laggingEnv(t)
+	ctx := context.Background()
+	now := c.Now()
+	for _, d := range []time.Duration{0, climbLag - 10*time.Second} {
+		c.Now = func() time.Time { return now.Add(d) }
+		if err := c.Run(ctx, 5); !isLater(err) || len(*kicks) != 0 {
+			t.Fatalf("after %v: %v, kicks %v, want waiting on GitHub", d, err, *kicks)
+		}
+	}
+	c.Now = func() time.Time { return now.Add(climbLag + 10*time.Second) }
+	if err := c.Run(ctx, 5); !isLater(err) {
+		t.Fatal(err)
+	}
+	if !c.Hints.Looking(1, "sha2", c.now()) || !slices.Equal(*kicks, []Key{{PR: 1}}) {
+		t.Fatalf("kicks %v: want the importer asked to look at #1's branch, and a sync", *kicks)
+	}
+	c.Now = func() time.Time { return now.Add(climbLag + 40*time.Second) }
+	if err := c.Run(ctx, 5); !isLater(err) || len(*kicks) != 1 {
+		t.Fatalf("%v, kicks %v: want one sync asked for, not one each try", err, *kicks)
+	}
+	c.Hints.Set(1, "sha2", x, c.now()) // the importer found it, and imported it
+	importRebase(c, sub, x)
+	if err := c.Run(ctx, 5); !isLater(err) || len(m.calls) != 1 {
+		t.Fatalf("no checks yet on its head: %v, merges %d, want waiting for them", err, len(m.calls))
+	}
+	h.checkRuns[x] = []github.CheckRun{{Name: "build", Status: "completed", Conclusion: "success"}}
+	if err := c.Run(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.calls) != 2 || m.calls[1].SHA != x {
+		t.Errorf("merges %+v, want #1 merged at its branch's head", m.calls)
+	}
+}
+
+// GitHub may start CI on a lagging PR's real head only as the PR
+// catches up (45 minutes in rehearsal #535): ciGrace after the head was
+// found with its checks missing, the /submit runs CI on the branch
+// (ci.github_workflow), once, and merges once they pass.
+func TestSubmitClimbRunsCIOnALaggingHead(t *testing.T) {
+	c, h, sub, m, _, x := laggingEnv(t)
+	var runs []string
+	c.RunCI = func(_ context.Context, branch string) error { runs = append(runs, branch); return nil }
+	ctx := context.Background()
+	now := c.Now()
+	c.Run(ctx, 5)
+	c.Now = func() time.Time { return now.Add(climbLag + 10*time.Second) }
+	c.Run(ctx, 5)
+	found := c.now()
+	c.Hints.Set(1, "sha2", x, found)
+	importRebase(c, sub, x)
+	at := func(d time.Duration) {
+		c.Now = func() time.Time { return found.Add(d) }
+		if err := c.Run(ctx, 5); !isLater(err) {
+			t.Fatalf("after %v: %v, want waiting for its checks", d, err)
+		}
+	}
+	at(ciGrace - 5*time.Second)
+	if len(runs) != 0 {
+		t.Fatalf("CI run %v before ciGrace: GitHub may yet start it", runs)
+	}
+	at(ciGrace + 5*time.Second)
+	at(ciGrace + 60*time.Second)
+	c.Hints.Set(1, "sha2", x, c.now()) // the importer finding it again
+	at(ciGrace + 120*time.Second)
+	if !slices.Equal(runs, []string{"topic"}) {
+		t.Fatalf("CI runs %v, want one, on #1's branch", runs)
+	}
+	h.checkRuns[x] = []github.CheckRun{{Name: "build", Status: "completed", Conclusion: "success"}}
+	if err := c.Run(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.calls) != 2 || m.calls[1].SHA != x {
+		t.Errorf("merges %+v, want #1 merged at its branch's head", m.calls)
+	}
+}
+
+// CI is run only for a head whose checks are missing on a lagging PR:
+// not while they run, nor on a PR GitHub shows the head of.
+func TestSubmitClimbRunsCIOnlyWhenGitHubDoesNot(t *testing.T) {
+	c, h, sub, _, _, x := laggingEnv(t)
+	var runs []string
+	c.RunCI = func(_ context.Context, branch string) error { runs = append(runs, branch); return nil }
+	ctx := context.Background()
+	now := c.Now()
+	c.Run(ctx, 5)
+	c.Now = func() time.Time { return now.Add(climbLag + 10*time.Second) }
+	c.Run(ctx, 5)
+	c.Hints.Set(1, "sha2", x, c.now())
+	importRebase(c, sub, x)
+	h.checkRuns[x] = []github.CheckRun{{Name: "build", Status: "in_progress"}}
+	c.Now = func() time.Time { return now.Add(climbLag + 10*time.Second + 2*ciGrace) }
+	if err := c.Run(ctx, 5); !isLater(err) || len(runs) != 0 {
+		t.Errorf("%v, CI runs %v: its checks running, want it waiting for them", err, runs)
+	}
+
+	c2, h2, sub2, _ := climbEnv(t)
+	c2.RunCI = c.RunCI
+	if err := c2.Run(ctx, 5); !isLater(err) {
+		t.Fatal(err)
+	}
+	restacked(c2, h2, sub2, "TRIVIAL_REBASE")
+	h2.checkRuns = map[string][]github.CheckRun{"sha2": {{Name: "build", Status: "completed", Conclusion: "success"}}}
+	c2.Now = func() time.Time { return now.Add(time.Hour / 2) }
+	if err := c2.Run(ctx, 5); !isLater(err) || len(runs) != 0 {
+		t.Errorf("%v, CI runs %v: GitHub's PR shows the head, want GitHub left to run CI", err, runs)
+	}
+}
+
+// Merging at the branch's head is a try: GitHub refusing it (its PR
+// still lagging) has the /submit wait for the PR, saying nothing.
+func TestSubmitClimbWaitsWhenALaggingMergeIsRefused(t *testing.T) {
+	c, h, sub, m, _, x := laggingEnv(t)
+	ctx := context.Background()
+	now := c.Now()
+	c.Run(ctx, 5)
+	c.Now = func() time.Time { return now.Add(climbLag + 10*time.Second) }
+	c.Run(ctx, 5)
+	c.Hints.Set(1, "sha2", x, c.now())
+	importRebase(c, sub, x)
+	h.checkRuns[x] = []github.CheckRun{{Name: "build", Status: "completed", Conclusion: "success"}}
+	m.err = &github.APIError{Status: 409, Message: "Head branch was modified. Review and try the merge again."}
+	before := len(h.ics)
+	if err := c.Run(ctx, 5); !isLater(err) || len(h.ics) != before {
+		t.Errorf("%v, replies %v: want it waiting, saying nothing", err, h.ics[before:])
+	}
+}
+
+// A lone /submit GitHub refuses as out of date with the branch (its PR
+// lagging GitHub's rebase: rehearsal #516) waits instead of failing,
+// looks past the PR, and merges at its branch's head once imported.
+func TestSubmitWaitsOnAnOutOfDatePR(t *testing.T) {
+	c, h, sub, m := climbEnv(t)
+	h.stack, h.stackPRs, h.base = nil, nil, "main"
+	x := strings.Repeat("e", 40)
+	var kicks []Key
+	c.Hints, c.Kick = &HeadHints{}, func(k Key) { kicks = append(kicks, k) }
+	m.err = &github.APIError{Status: 409, Message: `{"message":"Head branch is out of date. Review and try the merge again."}`}
+	before := len(h.ics)
+	ctx := context.Background()
+	if err := c.Run(ctx, 5); !isLater(err) || len(h.ics) != before {
+		t.Fatalf("%v, replies %v: want it waiting", err, h.ics[before:])
+	}
+	if !c.Hints.Looking(1, "sha2", c.now()) || !slices.Equal(kicks, []Key{{PR: 1}}) {
+		t.Fatalf("kicks %v: want #1's branch looked at", kicks)
+	}
+	m.err = nil
+	c.Hints.Set(1, "sha2", x, c.now())
+	importRebase(c, sub, x)
+	if err := c.Run(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.calls) != 2 || m.calls[1].SHA != x {
+		t.Errorf("merges %+v, want it merged at its branch's head", m.calls)
 	}
 }
 

@@ -75,6 +75,9 @@ type Importer struct {
 
 	// onImported runs after a patch set is imported (Code.OnExported).
 	onImported func(ctx context.Context, n int) error
+	// Hints are PR heads GitHub's branches have that its PRs do not show
+	// yet (HeadHints), left by a waiting /submit.
+	Hints *HeadHints
 	// link records a new PR <-> change link (Code.link).
 	link func(ctx context.Context, n int, origin, branch, changeID string, pr *github.PullRequest) error
 }
@@ -214,6 +217,28 @@ func (im *Importer) Import(ctx context.Context, branch string) error {
 			if err := noteHead(ctx, im.Store, n, prs[i].Head.SHA, listed); err != nil {
 				return err
 			}
+		}
+	}
+	// A PR GitHub has not caught up with yet (HeadHints: a waiting
+	// /submit asked) is imported at the head its branch has, as git says
+	// (GitHub's API and activity log lag with the PR): what is fetched
+	// (its branch, for one in this repository), and what the usual checks
+	// below vet. Only after noting the heads above, which are what the PR
+	// shows people.
+	for i := range prs {
+		pr := &prs[i]
+		if !im.Hints.Looking(pr.Number, pr.Head.SHA, time.Now()) || pr.HeadRepo() != im.GitHub.Owner+"/"+im.GitHub.Repo || !safeHeadRef(pr.Head.Ref) {
+			continue
+		}
+		tip, err := im.branchTip(ctx, pr.Head.Ref)
+		if err != nil {
+			im.Logger.Warn("reading a lagging PR's branch", "pr", pr.Number, "err", err)
+			continue
+		}
+		if tip != pr.Head.SHA && fullSHA.MatchString(tip) {
+			im.Hints.Set(pr.Number, pr.Head.SHA, tip, time.Now())
+			im.Logger.Info("GitHub's PR lags its branch: importing the branch's head", "pr", pr.Number, "shown", short(pr.Head.SHA), "head", short(tip))
+			pr.Head.SHA = tip
 		}
 	}
 	repo := im.GitHub.Owner + "/" + im.GitHub.Repo
@@ -1501,6 +1526,25 @@ func sameGitHubUser(a, b github.User) bool {
 
 // have fetches Gerrit's ref, whose commit is commit, unless the mirror has
 // it.
+// branchTip is the commit GitHub's branch ref is at, read from git: what
+// GitHub has, even while its API and events lag it.
+func (im *Importer) branchTip(ctx context.Context, ref string) (string, error) {
+	env, err := githubCredEnv(ctx, im.GitHub)
+	if err != nil {
+		return "", err
+	}
+	out, err := im.Mirror.GitEnv(ctx, env, nil, "ls-remote", im.GitHubURL, "refs/heads/"+ref)
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if f := strings.Fields(line); len(f) == 2 && f[1] == "refs/heads/"+ref {
+			return f[0], nil
+		}
+	}
+	return "", fmt.Errorf("no branch %s on GitHub", ref)
+}
+
 func (im *Importer) have(ctx context.Context, commit, ref string) error {
 	if _, err := im.Mirror.Git(ctx, nil, "cat-file", "-e", commit+"^{commit}"); err != nil {
 		if _, err := im.Mirror.Git(ctx, nil, "fetch", "--quiet", "origin", ref); err != nil {

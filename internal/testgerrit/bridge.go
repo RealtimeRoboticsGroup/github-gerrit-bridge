@@ -171,6 +171,9 @@ type ProjectConfig struct {
 	// GitHubOwned makes GitHub own the branches (branch_owner: github,
 	// design §3.1). It needs UserApp.
 	GitHubOwned bool
+	// GitHubWorkflow is ci.github_workflow: the GitHub Actions workflow
+	// the bridge may run on a PR's branch.
+	GitHubWorkflow string
 	// GerritURL, if set, is the Gerrit URL the bridge uses instead of the
 	// server's own (a front proxy), and ChecksURL where browsers fetch
 	// its Checks tab (under GerritURL's path, where GitHub owns).
@@ -245,6 +248,9 @@ github:
 	}
 	if c.ChecksURL != "" {
 		fmt.Fprintf(&b, "  checks_url: %s\n", c.ChecksURL)
+	}
+	if c.GitHubWorkflow != "" {
+		fmt.Fprintf(&b, "  github_workflow: %s\n", c.GitHubWorkflow)
 	}
 	if c.StatusListen != "" {
 		fmt.Fprintf(&b, "status_listen: %q\n", c.StatusListen)

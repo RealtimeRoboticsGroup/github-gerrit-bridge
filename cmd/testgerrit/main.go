@@ -372,7 +372,7 @@ func followProject(ctx context.Context, s *testgerrit.Server, bridgeDir string, 
 		File: f.project + ".yaml", Project: f.project, Owner: owner, Repo: name, Listen: f.listen, StatusListen: f.statusListen,
 		Account: testgerrit.GitHubOwnedAccount, Secrets: secrets,
 		Identity: ids, ImportCreatedAfter: time.Now(), ResyncInterval: 15 * time.Minute, TokenUser: f.bot,
-		GitHubOwned: true, GerritURL: f.gerritURL, ChecksURL: f.checksURL,
+		GitHubOwned: true, GitHubWorkflow: "ci.yml", GerritURL: f.gerritURL, ChecksURL: f.checksURL,
 		UserApp: &testgerrit.UserApp{
 			ClientID: app.ClientID, ClientSecretFile: app.ClientSecretFile, PublicURL: "http://" + f.listen,
 			TokensFile: filepath.Join(bridgeDir, f.project+"-user-tokens"), KeyFile: key,

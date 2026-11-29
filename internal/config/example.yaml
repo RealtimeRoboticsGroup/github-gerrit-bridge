@@ -127,3 +127,8 @@ ci:
   # gerrit.url (https://host/gerrit/bridge for https://host/gerrit), so
   # browsers send their Gerrit session, whose cookie is for Gerrit's path.
   # checks_url: https://realtimeroboticsgroup.org/gerrit-bridge
+  # With branch_owner github: a GitHub Actions workflow (with a
+  # workflow_dispatch trigger) to run on a PR's branch when GitHub, lagging
+  # after a merge below, has not started CI on the head it rebased it to
+  # (a /submit up the stack waits for it). Needs Actions write access.
+  # github_workflow: ci.yml

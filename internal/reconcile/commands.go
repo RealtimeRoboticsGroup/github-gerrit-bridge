@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"regexp"
 	"slices"
 	"strconv"
@@ -162,6 +163,14 @@ type Commands struct {
 	Logger  *slog.Logger
 	// Now is the clock (time.Now if nil).
 	Now func() time.Time
+
+	// Hints are PR heads GitHub's branches have that its PRs do not show
+	// yet (HeadHints), shared with the importer; Kick asks for a sync.
+	Hints *HeadHints
+	Kick  func(Key)
+	// RunCI, if set, runs CI on a PR's branch (ci.github_workflow), for
+	// a head whose PR lags it (runCI).
+	RunCI func(ctx context.Context, branch string) error
 
 	// memos is what the bridge remembers of the commands it has run, by
 	// comment: a /submit climbing a stack is run again and again.
@@ -510,7 +519,18 @@ func (c *Commands) merge(ctx context.Context, n int, ic github.IssueComment, hea
 		return fmt.Sprintf("@%s: `/submit` was not run: this PR is based on `%s`, not `%s`. Merge the PRs below it first.",
 			ic.User.Login, forGitHub(pr.Base.Ref), st.State.Branch), nil
 	}
-	merged, method, fail, err := c.mergeLayer(ctx, n, ic, st, pr, sha, message, "this PR")
+	merged, method, fail, stale, err := c.mergeLayer(ctx, n, ic, st, pr, sha, message, "this PR")
+	if stale && err == nil {
+		// GitHub calls it out of date with the branch: rebased there, but
+		// its PR lags (at times 20 minutes or more). The command climbs
+		// on from here, as a one-PR stack: merged once GitHub (or its
+		// branch's activity log) has the rebase, imported as a pure
+		// rebase, with its checks passed.
+		c.Logger.Info("/submit: GitHub refused the merge as out of date; waiting for it", "change", n, "pr", pr.Number, "head", short(sha))
+		c.lookPastPR(n, pr)
+		c.withMemo(ic, func(m *memo) { m.climbing = true })
+		return "", waitFor(climbRetry)
+	}
 	if err != nil || fail != "" {
 		return fail, err
 	}
@@ -521,7 +541,10 @@ func (c *Commands) merge(ctx context.Context, n int, ic github.IssueComment, hea
 // author, with message the change's commit message: the commit it made
 // and how, or fail, the reply saying why not (which is how it names the
 // PR). An error is for a command not handled yet (who asked is unknown).
-func (c *Commands) mergeLayer(ctx context.Context, n int, ic github.IssueComment, st *state.Change, pr *github.PullRequest, sha, message, which string) (merged, method, fail string, err error) {
+//
+// stale is set (with fail) when GitHub refused it as out of date with the
+// branch: rebased there, but not that its PR shows yet.
+func (c *Commands) mergeLayer(ctx context.Context, n int, ic github.IssueComment, st *state.Change, pr *github.PullRequest, sha, message, which string) (merged, method, fail string, stale bool, err error) {
 	method = "squash"
 	if st.State.Origin == "github" {
 		// GitHub lists at most 250 of a PR's commits: one with more is
@@ -532,7 +555,7 @@ func (c *Commands) mergeLayer(ctx context.Context, n int, ic github.IssueComment
 		}
 		if err != nil {
 			c.Logger.Warn("/submit: listing the PR's commits", "change", n, "pr", pr.Number, "err", err)
-			return "", "", fmt.Sprintf("@%s: `/submit` was not run: the bridge could not read %s's commits (see its log). Post it again, or use the merge button.", ic.User.Login, which), nil
+			return "", "", fmt.Sprintf("@%s: `/submit` was not run: the bridge could not read %s's commits (see its log). Post it again, or use the merge button.", ic.User.Login, which), false, nil
 		}
 		if has {
 			method = "merge"
@@ -556,7 +579,7 @@ func (c *Commands) mergeLayer(ctx context.Context, n int, ic github.IssueComment
 		Message: msg + strings.Join(trailers, "\n"), Stacked: pr.Stack != nil, Base: st.State.Branch}
 	merged, linked, err := c.Merger.Merge(ctx, ic.User, pr.Number, sha, in)
 	if isIdentityUnknown(err) {
-		return "", "", "", err
+		return "", "", "", false, err
 	}
 	switch {
 	case !linked && err == nil:
@@ -564,10 +587,10 @@ func (c *Commands) mergeLayer(ctx context.Context, n int, ic github.IssueComment
 		if c.LinkURL != "" {
 			link = "link it at " + c.LinkURL
 		}
-		return "", "", fmt.Sprintf("@%s: `/submit` merges on GitHub as you, with your linked GitHub account, and yours is not linked: %s, or use the merge button.", ic.User.Login, link), nil
+		return "", "", fmt.Sprintf("@%s: `/submit` merges on GitHub as you, with your linked GitHub account, and yours is not linked: %s, or use the merge button.", ic.User.Login, link), false, nil
 	case err == nil:
 		c.Logger.Info("merged on GitHub for /submit", "change", n, "pr", pr.Number, "by", ic.User.Login, "method", method, "commit", merged)
-		return merged, method, "", nil
+		return merged, method, "", false, nil
 	}
 	c.Logger.Warn("merge on GitHub for /submit failed", "change", n, "pr", pr.Number, "by", ic.User.Login, "err", err)
 	// GitHub's own refusals are for the user (not mergeable, a newer
@@ -577,5 +600,6 @@ func (c *Commands) mergeLayer(ctx context.Context, n int, ic github.IssueComment
 	if errors.As(err, &ae) && ae.Status < 500 && ae.Message != "" {
 		why = ae.Message
 	}
-	return "", "", fmt.Sprintf("@%s: GitHub did not merge %s:\n\n> %s", ic.User.Login, which, strings.ReplaceAll(forGitHub(why), "\n", "\n> ")), nil
+	stale = errors.As(err, &ae) && ae.Status == http.StatusConflict && strings.Contains(ae.Message, "out of date")
+	return "", "", fmt.Sprintf("@%s: GitHub did not merge %s:\n\n> %s", ic.User.Login, which, strings.ReplaceAll(forGitHub(why), "\n", "\n> ")), stale, nil
 }

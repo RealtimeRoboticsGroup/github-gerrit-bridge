@@ -1519,6 +1519,13 @@ func (c *Code) observe(ctx context.Context, branch string, refused map[int]strin
 			continue
 		}
 		s.GitHubBranches[st.State.HeadBranch] = pr.Head.SHA
+		if c.Importer != nil {
+			// Where GitHub's PR lags its branch (HeadHints), the branch's
+			// head, as imported: not a push of Gerrit's back over it.
+			if to, ok := c.Importer.Hints.For(pr.Number, pr.Head.SHA, time.Now()); ok {
+				s.GitHubBranches[st.State.HeadBranch] = to
+			}
+		}
 		if _, _, fork := github.SplitHeadKey(st.State.HeadBranch); fork {
 			full, err := c.GitHub.GetPull(ctx, pr.Number) // listed PRs lack maintainer_can_modify
 			if err != nil {

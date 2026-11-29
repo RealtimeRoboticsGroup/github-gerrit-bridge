@@ -147,7 +147,30 @@ checklist.
   the comment, and is posted again). It waits at most an hour on any one
   PR for GitHub (to list it merged, move it, work out whether it can
   merge) or for the import of its rebase, then stops saying so; its
-  checks may run as long as they take.
+  checks may run as long as they take, but must all be there: every
+  check the head the commenter saw had must have run on the head merged
+  (CI starts on a new head only as GitHub gets to it).
+- **GitHub's PR lagging its branch.** GitHub moves the branch of every
+  PR above a merge within 6 seconds of it (50 rehearsal merges), and the
+  PR follows within 11 in nearly all; but at times the PR (its head,
+  mergeability, events, CI, even the branch's activity log) lags for 20
+  minutes or more (100 seconds, 36 minutes and over 3 hours, seen
+  2026-11-28). A `/submit` waiting a minute on such a PR, or told by
+  GitHub that it is out of date with the branch (a lone `/submit` too,
+  which then waits instead of failing), asks the importer to look past
+  the PR (`HeadHints`): it reads the branch from git (`ls-remote`), which
+  has GitHub's rebase, and imports that as the PR's head, through every
+  usual check, as a pure rebase; the sync then leaves the branch as
+  GitHub has it, though the PR shows the head before. The `/submit`
+  merges there once its checks are there and pass, without waiting for
+  GitHub's mergeability. GitHub may start CI on that head only as the
+  PR catches up (45 minutes, seen 2026-11-28), while a push of its own
+  starts it within seconds even then: with `ci.github_workflow` (a
+  workflow with a `workflow_dispatch` trigger), a head whose checks are
+  still missing 30 seconds after it was found gets that workflow run on
+  the PR's branch, once (`runCI`). That merge is a try: whatever GitHub
+  says to it, the command waits for the PR to catch up, as before,
+  within the hour.
   Every layer, on every attempt, must be at the code the commenter saw:
   the patch set it had on GitHub a minute before the comment, or later
   ones Gerrit calls `TRIVIAL_REBASE` or `NO_CHANGE`. Anything else stops

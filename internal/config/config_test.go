@@ -295,7 +295,11 @@ func TestBranchOwner(t *testing.T) {
 	if _, err := Parse([]byte(full + userApp + "branch_owner: github\nci:\n  checks_url: https://gerrit.example.com/bridge\n")); err != nil {
 		t.Errorf("checks_url under Gerrit's origin: %v", err)
 	}
+	if c, err := Parse([]byte(full + userApp + "branch_owner: github\nci:\n  github_workflow: ci.yml\n")); err != nil || c.CI.GitHubWorkflow != "ci.yml" {
+		t.Errorf("github_workflow with github: %v", err)
+	}
 	for name, cfg := range map[string]string{
+		"github_workflow with gerrit":  full + "ci:\n  github_workflow: ci.yml\n",
 		"unknown owner":                full + "branch_owner: gitlab\n",
 		"no user app":                  full + "branch_owner: github\n",
 		"buildkite with github":        full + userApp + "branch_owner: github\nci:\n  buildkite:\n    organization: o\n    pipeline: p\n    token_file: /t\n",

@@ -523,6 +523,13 @@ func run(configPath string, dryRun bool, logger *slog.Logger) error {
 	// hour per commenter.
 	commands.Replies = &reconcile.Budget{N: 20, Per: time.Hour}
 	setMode(cfg.GitHubOwned(), code, comments, commands, checks)
+	// A waiting /submit hints the importer at PR heads GitHub's branches
+	// have before its PRs show them, and asks for the PR's sync.
+	commands.Hints = &reconcile.HeadHints{}
+	code.Importer.Hints, commands.Kick = commands.Hints, q.Add
+	if wf := cfg.CI.GitHubWorkflow; wf != "" && cfg.GitHubOwned() {
+		commands.RunCI = func(ctx context.Context, branch string) error { return gh.DispatchWorkflow(ctx, wf, branch) }
+	}
 	dispatch := newDispatcher(code, comments, commands, checks, store, users, q.Add, logger)
 	wg.Go(func() { reconcile.Work(ctx, q, dispatch, cfg.Workers, tally, logger) })
 	wg.Go(func() {

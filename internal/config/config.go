@@ -222,6 +222,14 @@ type CI struct {
 	// For that, it must be on Gerrit's own origin (a path under
 	// gerrit.url's host), so browsers send their Gerrit session along.
 	ChecksURL string `yaml:"checks_url"`
+	// GitHubWorkflow, with branch_owner github, is a GitHub Actions
+	// workflow (its file name, e.g. ci.yml, with a workflow_dispatch
+	// trigger) the bridge runs on a PR's branch when GitHub lags its own
+	// CI: after a merge below, GitHub rebases the PRs above at once, but
+	// may start their CI only as their PRs catch up, which has taken 45
+	// minutes, while a /submit up the stack waits for it. Unset, it
+	// waits. The bridge's token needs Actions write access.
+	GitHubWorkflow string `yaml:"github_workflow"`
 }
 
 // Buildkite is the pipeline gerrit-buildkite triggers.
@@ -394,6 +402,9 @@ func (c *Config) validate() error {
 	case OwnerGerrit:
 		if c.CI.ChecksURL != "" && c.CI.Buildkite == nil {
 			errs = append(errs, errors.New("ci.checks_url needs ci.buildkite"))
+		}
+		if c.CI.GitHubWorkflow != "" {
+			errs = append(errs, errors.New("ci.github_workflow is for branch_owner github: Gerrit-owned branches run CI from Gerrit"))
 		}
 	case OwnerGitHub:
 		// Gerrit-born changes reach GitHub only from people whose linked

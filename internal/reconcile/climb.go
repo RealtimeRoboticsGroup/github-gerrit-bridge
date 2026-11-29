@@ -20,6 +20,13 @@ const climbRetry = 30 * time.Second
 // maxCommandAge).
 const climbPatience = time.Hour
 
+// climbLag is how long a /submit waits on GitHub for a PR before it
+// looks past the PR, at its branch, in git (lookPastPR): GitHub
+// moved the branch of every PR above a merge within 6 seconds of it in
+// 50 rehearsal merges, and its PR followed within 11 in 47 of them; the
+// other 3 took 100 seconds, 36 minutes and over 3 hours.
+const climbLag = time.Minute
+
 // unchangedKinds are the patch set kinds that change no code: GitHub's
 // rebase of a PR onto the squash of the one below it is imported as one.
 var unchangedKinds = map[string]bool{"TRIVIAL_REBASE": true, "NO_CHANGE": true}
@@ -124,9 +131,17 @@ func (c *Commands) climb(ctx context.Context, n int, ic github.IssueComment, top
 		c.Logger.Info("/submit climbing its stack: waiting", "change", n, "pr", top.Number, "bottom", b.pr, "for", why)
 		return "", waitFor(climbRetry)
 	}
+	// GitHub's PR may lag its branch: then its head is the one its
+	// branch has (HeadHints), once imported, with GitHub's mergeability
+	// (which lags with it) left to GitHub's merge to say.
+	head, lagging := pr.Head.SHA, false
+	if to, ok := c.Hints.For(b.pr, pr.Head.SHA, c.now()); ok {
+		head, lagging = to, true
+	}
 	// waitOn waits for GitHub, or the import, at most climbPatience on
-	// each PR.
-	waitOn := func(why string) (string, error) {
+	// each PR; past climbLag, with look, it looks past the PR, at where
+	// GitHub has its branch.
+	waitOn := func(why string, look bool) (string, error) {
 		since := c.now()
 		c.withMemo(ic, func(m *memo) {
 			if t, ok := m.waiting[b.pr]; ok {
@@ -135,6 +150,9 @@ func (c *Commands) climb(ctx context.Context, n int, ic github.IssueComment, top
 				m.waiting[b.pr] = since
 			}
 		})
+		if look && !lagging && c.now().Sub(since) > climbLag {
+			c.lookPastPR(n, pr)
+		}
 		if c.now().Sub(since) > climbPatience {
 			c.Logger.Warn("/submit climbing its stack: gave up waiting", "change", n, "pr", top.Number, "bottom", b.pr, "for", why)
 			return stop("#%d was still waiting for %s after %v (see the bridge's log). Post /submit again once it is ready.", b.pr, why, climbPatience)
@@ -147,26 +165,48 @@ func (c *Commands) climb(ctx context.Context, n int, ic github.IssueComment, top
 	case done || pr.Merged:
 		// Merged by this command already, if GitHub's reads do not say
 		// so yet: never merged twice.
-		return waitOn("GitHub to list it merged")
+		return waitOn("GitHub to list it merged", false)
 	case pr.State != "open":
 		return stop("#%d, below it, was closed without being merged.", b.pr)
 	case pr.Base.Ref != st.State.Branch:
-		return waitOn("GitHub to move it onto `" + st.State.Branch + "`")
+		return waitOn("GitHub to move it onto `"+st.State.Branch+"`", true)
 	case pr.MergeableState == "dirty":
 		return stop("GitHub could not rebase #%d onto `%s` (a conflict). Rebase it in Gerrit, then post /submit again.", b.pr, st.State.Branch)
-	case pr.MergeableState == "" || pr.MergeableState == "unknown":
-		return waitOn("GitHub to work out whether it can merge")
-	case b.want == "" || pr.Head.SHA != b.want:
-		return waitOn("its head on GitHub to be imported into Gerrit")
+	case !lagging && (pr.MergeableState == "" || pr.MergeableState == "unknown"):
+		return waitOn("GitHub to work out whether it can merge", true)
+	case b.want == "" || head != b.want:
+		// GitHub's PR has a head the bridge has yet to import: the lag is
+		// the bridge's, not GitHub's, and nothing to look past.
+		return waitOn("its head on GitHub to be imported into Gerrit", false)
 	}
-	pending, err := c.checksPending(ctx, pr.Head.SHA, b.seenGH)
+	pending, missing, err := c.checksPending(ctx, head, b.seenGH)
 	if err != nil {
 		return "", err
 	}
 	if pending {
+		if missing {
+			c.runCI(ctx, b.n, pr, head)
+		}
 		return wait("its checks")
 	}
-	merged, method, fail, err := c.mergeLayer(ctx, b.n, ic, b.st, pr, pr.Head.SHA, b.message, fmt.Sprintf("#%d", b.pr))
+	if lagging {
+		c.Logger.Info("/submit: merging at the head GitHub has the branch at, which its PR does not show yet", "change", b.n, "pr", b.pr, "shown", short(pr.Head.SHA), "head", short(head))
+	}
+	merged, method, fail, stale, err := c.mergeLayer(ctx, b.n, ic, b.st, pr, head, b.message, fmt.Sprintf("#%d", b.pr))
+	if lagging && fail != "" && err == nil {
+		// Merging at the branch's head before GitHub's PR shows it is
+		// worth a try, never a reason to stop: whatever GitHub says, the
+		// command waits for the PR to catch up, as it would have.
+		c.Logger.Warn("/submit: GitHub did not merge at the branch's head its PR does not show yet; waiting for it", "change", b.n, "pr", b.pr, "head", short(head), "github", fail)
+		return waitOn("GitHub to catch up with its branch", false)
+	}
+	if stale && err == nil {
+		// GitHub calls it out of date with the branch: its PR lags. Wait
+		// for it, looking past it, as for its rebase.
+		c.Logger.Info("/submit: GitHub refused the merge as out of date; waiting for it", "change", b.n, "pr", b.pr, "head", short(head))
+		c.lookPastPR(n, pr)
+		return waitOn("GitHub to catch up with its branch", false)
+	}
 	if err != nil || fail != "" {
 		if fail != "" && b.pr != top.Number {
 			fail += fmt.Sprintf("\n\n`/submit` stopped there, below this PR.")
@@ -222,10 +262,10 @@ func (c *Commands) layerSeen(ctx context.Context, n int, st *state.Change, at ti
 }
 
 // checksPending reports whether any check on commit sha is not done yet,
-// or not even there: every check commit before had (the head the
-// commenter saw) must have run on sha too. CI starts on a new head
+// or not even there (missing): every check commit before had (the head
+// the commenter saw) must have run on sha too. CI starts on a new head
 // only as GitHub gets to it, and none yet is not all passed.
-func (c *Commands) checksPending(ctx context.Context, sha, before string) (bool, error) {
+func (c *Commands) checksPending(ctx context.Context, sha, before string) (pending, missing bool, err error) {
 	names := func(sha string) (map[string]bool, bool, error) {
 		runs, err := c.GitHub.CheckRuns(ctx, sha)
 		if err != nil {
@@ -247,17 +287,48 @@ func (c *Commands) checksPending(ctx context.Context, sha, before string) (bool,
 		return have, pending, nil
 	}
 	have, pending, err := names(sha)
-	if err != nil || pending || before == "" || before == sha {
-		return pending, err
+	if err != nil || before == "" || before == sha {
+		return pending, false, err
 	}
 	had, _, err := names(before)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	for name := range had {
 		if !have[name] {
-			return true, nil
+			return true, true, nil
 		}
 	}
-	return false, nil
+	return pending, false, nil
+}
+
+// runCI runs CI (RunCI) on PR pr's branch, at head, which its PR does
+// not show yet: GitHub runs it there only as the PR catches up, which
+// has taken 45 minutes, and the merge waits for it. Once per head
+// (HeadHints.Run), and only if it has not started by itself. A run
+// that does not start is logged, and the command waits as before.
+func (c *Commands) runCI(ctx context.Context, n int, pr *github.PullRequest, head string) {
+	if c.RunCI == nil || !c.Hints.Run(pr.Number, pr.Head.SHA, c.now()) {
+		return
+	}
+	if err := c.RunCI(ctx, pr.Head.Ref); err != nil {
+		c.Logger.Warn("/submit: could not run CI on the branch's head its PR does not show yet", "change", n, "pr", pr.Number, "head", short(head), "err", err)
+		return
+	}
+	c.Logger.Info("/submit: GitHub's PR lags; ran CI on its branch's head", "change", n, "pr", pr.Number, "branch", pr.Head.Ref, "head", short(head))
+}
+
+// lookPastPR asks for PR pr, whose GitHub reads lag (the PR change n's
+// /submit waits on), to be looked past: the importer reads its branch
+// from git, and imports the head there if GitHub moved it on from the
+// one the PR shows (its rebase of it, as a merge below was), noting it
+// for this command to merge at (HeadHints). The PR is synced now.
+func (c *Commands) lookPastPR(n int, pr *github.PullRequest) {
+	if !c.Hints.Look(pr.Number, pr.Head.SHA, c.now()) {
+		return
+	}
+	c.Logger.Info("/submit: GitHub's PR lags; looking at its branch", "change", n, "pr", pr.Number, "shown", short(pr.Head.SHA))
+	if c.Kick != nil {
+		c.Kick(Key{PR: pr.Number})
+	}
 }

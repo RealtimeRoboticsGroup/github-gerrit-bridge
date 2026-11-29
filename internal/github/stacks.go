@@ -162,3 +162,11 @@ func (c *Client) Statuses(ctx context.Context, sha string) ([]Status, error) {
 	_, err := c.Do(ctx, http.MethodGet, c.RepoPath("commits/"+sha+"/status?per_page=100"), nil, &out)
 	return out.Statuses, err
 }
+
+// DispatchWorkflow runs GitHub Actions workflow (its file name, e.g.
+// ci.yml) on branch ref, by its workflow_dispatch trigger: its checks
+// land on the branch's head commit as a push's would.
+func (c *Client) DispatchWorkflow(ctx context.Context, workflow, ref string) error {
+	_, err := c.Do(ctx, http.MethodPost, c.RepoPath("actions/workflows/"+url.PathEscape(workflow)+"/dispatches"), map[string]string{"ref": ref}, nil)
+	return err
+}
