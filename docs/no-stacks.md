@@ -183,12 +183,28 @@ on it meanwhile:
   the target branch closes that window, if its success is posted only
   after the vote sync.
 
-### Where Gerrit owns the branch (AOS)
+### Where Gerrit owns the branch (AOS), at the same time
+
+Both owners change together (the owner's decision): one shape, one
+setting, and no stack code left behind for one of them.
 
 Stacks are only a view there: nothing merges on GitHub, and replication
-writes the target branch. Without them, the swap-and-retarget at submit
-(design §6.7) no longer unstacks first. Proposed for both owners, so there
-is one shape; it could be done for GitHub-owned first and AOS after.
+writes the target branch. So the change there is the shape alone:
+
+- No stacks, and the bridge's existing ones dissolved, as above.
+- The swap-and-retarget at submit (design §6.7, `PrepareSubmit` and the
+  plan's) no longer takes a PR out of its stack before retargeting it:
+  there is none. The race it runs against replication is one call
+  shorter.
+- No rebase after a merge: Gerrit owns the chain and its submits, and a
+  change above a submitted one stays where its owner left it, as in
+  Gerrit (rule 2 freezes it if its parent is outdated, as now).
+- When the bridge deletes a merged change's branch, the PR above has been
+  retargeted already (its parent is on the branch); GitHub's automatic
+  retarget, which a stack's layers relied on, is not needed.
+
+Every AOS-mode behavior this changes gets its test in
+`gerrit_owned_regression_test.go`.
 
 ## What goes away
 
@@ -234,6 +250,8 @@ about GitHub-born stacks.
 4. Mixed chains fall back on Gerrit: the bridge rebases only Gerrit-born
    changes, and stops where it reaches one it does not.
 5. The bridge's existing stacks on team1868 are dissolved.
+6. Where Gerrit owns the branch (AOS), the same, at the same time: no
+   stacks, the existing ones dissolved, no rebase after a submit.
 
 ## Still open
 
@@ -257,8 +275,11 @@ Behind a setting (`github.stacks: false`; default unchanged):
    times as the 50 merges the lag numbers came from, and compare: how
    long until the PR shows the new head, and until its CI starts, after
    each merge.
-4. If the PRs keep up, make it the default, run the full rehearsal, then
-   delete what goes away, one commit at a time, each with its tests.
+4. Run the Gerrit-owned rehearsal (`tools/testenv/rehearsal.sh`) with
+   stacks off: chains, reorders, partial submits, abandons and restores.
+5. If both hold, make it the default for both owners, run both full
+   rehearsals, then delete what goes away, one commit at a time, each
+   with its tests.
 
 If PRs lag without stacks too, the rebase still makes the bridge the only
 writer of its branches, and `HeadHints` and `runCI` stay.
