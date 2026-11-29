@@ -151,20 +151,7 @@ func Start(ctx context.Context, o Options) (*Server, error) {
 		}
 	}
 	// (Re)apply the settings that keep the site local and quiet.
-	for _, kv := range [][2]string{
-		{"gerrit.canonicalWebUrl", s.URL + "/"},
-		{"httpd.listenUrl", s.URL + "/"},
-		{"sshd.listenAddress", s.SSHAddr},
-		{"sendemail.enable", "false"},
-		{"container.javaHome", filepath.Dir(filepath.Dir(o.Java))},
-		{"index.batchThreads", "1"},
-		// What anyone's PR may bring (the bridge also refuses PRs over
-		// its own bounds, design §7.1).
-		{"receive.maxObjectSizeLimit", "25m"},
-		// Let people attach "Apply fix" suggestions to comments, which
-		// the bridge maps to GitHub suggestions.
-		{"experiments.enabled", "GerritBackendFeature__allow_fix_suggestions_in_comments"},
-	} {
+	for _, kv := range siteSettings(s.URL, s.SSHAddr, o.Java) {
 		c := exec.CommandContext(ctx, "git", "config", "-f", filepath.Join(o.Site, "etc", "gerrit.config"), kv[0], kv[1])
 		if out, err := c.CombinedOutput(); err != nil {
 			return nil, fmt.Errorf("git config %s: %w: %s", kv[0], err, out)
@@ -619,4 +606,27 @@ func (s *Server) SetupCI(ctx context.Context, project, username string) (*User, 
 	// Voting Verified comes from Service Users (ConfigureProject), as on
 	// AOS; the CI group just names the account's role.
 	return u, nil
+}
+
+// siteSettings are what Start (re)applies to the site's gerrit.config.
+func siteSettings(url, sshAddr, java string) [][2]string {
+	return [][2]string{
+		{"gerrit.canonicalWebUrl", url + "/"},
+		{"httpd.listenUrl", url + "/"},
+		{"sshd.listenAddress", sshAddr},
+		{"sendemail.enable", "false"},
+		{"container.javaHome", filepath.Dir(filepath.Dir(java))},
+		{"index.batchThreads", "1"},
+		// What anyone's PR may bring (the bridge also refuses PRs over
+		// its own bounds, design §7.1).
+		{"receive.maxObjectSizeLimit", "25m"},
+		// Let people attach "Apply fix" suggestions to comments, which
+		// the bridge maps to GitHub suggestions.
+		{"experiments.enabled", "GerritBackendFeature__allow_fix_suggestions_in_comments"},
+		// Collect garbage hourly: nothing else packs the pushes a test
+		// site takes, and 40,178 packs in one project (2026-11-29) made
+		// every fetch, ls-remote and push to it take seconds.
+		{"gc.startTime", "00:00"},
+		{"gc.interval", "1 hour"},
+	}
 }

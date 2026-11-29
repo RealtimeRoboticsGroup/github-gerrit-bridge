@@ -44,3 +44,18 @@ func TestWriteProjectConfigGitHubOwned(t *testing.T) {
 		t.Errorf("config: %+v", c)
 	}
 }
+// A test site collects its garbage on a schedule: nothing else does, and
+// a rehearsed project reached 40,178 packs (2026-11-29), every git
+// operation on it taking seconds.
+func TestSiteCollectsGarbage(t *testing.T) {
+	got := map[string]string{}
+	for _, kv := range siteSettings("http://127.0.0.1:1/gerrit", "127.0.0.1:2", "/j/bin/java") {
+		got[kv[0]] = kv[1]
+	}
+	if got["gc.startTime"] == "" || got["gc.interval"] != "1 hour" {
+		t.Errorf("gc.startTime %q, gc.interval %q: want an hourly gc", got["gc.startTime"], got["gc.interval"])
+	}
+	if got["httpd.listenUrl"] != "http://127.0.0.1:1/gerrit/" || got["sshd.listenAddress"] != "127.0.0.1:2" || got["container.javaHome"] != "/j" {
+		t.Errorf("site settings %v", got)
+	}
+}
