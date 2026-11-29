@@ -1,7 +1,13 @@
 # Proposal: relation chains without GitHub stacks
 
 Status: proposed 2026-11-28; the owner's decisions of 2026-11-28 are in.
-Nothing here is built yet.
+Built behind `github.stacks: false` (default true): the shape for both
+owners, the rebase after a merge, and the climb's one-layer rebase
+(cf996ae through c532235). On 3.14 the rebase needs Rebase on
+`refs/heads/*` for the bridge's group (integration's
+`TestRebaseChainOnBehalfOfUploader`). The experiment on the test
+instance is next; the votes part (GitHub's dismissal off, `gerrit/sync`
+required) waits for it.
 
 ## Summary
 

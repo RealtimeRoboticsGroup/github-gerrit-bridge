@@ -18,6 +18,26 @@ BRT_CLONE=${HOME}/local/bridge-play-brt
 GH=${GH:-${HOME}/bin/gh}
 RUN=$(date +%H%M%S)
 TIMEOUT=${TIMEOUT:-150}
+# Whether the bridge under test puts chains in GitHub's stacks: its
+# github.stacks (docs/no-stacks.md). The chain checks check either.
+STACKS=${BRIDGE_TEST_STACKS:-true}
+# stack_size <pr>: its native stack's size, or, with stacks off, the
+# length of the chain of bridge PRs its base makes, provided none is in a
+# stack (so the checks below read the same either way).
+stack_size() {
+  if [[ "${STACKS}" == true ]]; then me api "repos/${R}/pulls/$1" --jq '.stack.size // 0'; return; fi
+  local n=$1 len=0 pr
+  while :; do
+    pr=$(me api "repos/${R}/pulls/${n}")
+    [[ "$(jq -r .stack <<<"${pr}")" == null ]] || { echo 0; return; }
+    len=$((len + 1))
+    local base; base=$(jq -r .base.ref <<<"${pr}")
+    [[ "${base}" == gerrit/* ]] || break
+    n=$(me api "repos/${R}/pulls?head=${R%%/*}:${base}&state=open" --jq '.[0].number // empty')
+    [[ -n "${n}" ]] || break
+  done
+  [[ "${len}" -ge 2 ]] && echo "${len}" || echo 0
+}
 
 PASSED=0
 FAILED=0
@@ -80,10 +100,10 @@ commit "${ME_CLONE}" "chain-${RUN}-3.txt" "${S3}"
 (cd "${ME_CLONE}" && git push -q gerrit HEAD:refs/for/main 2>/dev/null)
 stacked() {
   local a b c; a=$(pr_for "${S1}"); b=$(pr_for "${S2}"); c=$(pr_for "${S3}")
-  [[ -n "$c" ]] && [[ "$(me api "repos/${R}/pulls/$c" --jq '.stack.size // 0')" == 3 ]] &&
+  [[ -n "$c" ]] && [[ "$(stack_size "$c")" == 3 ]] &&
     [[ "$(me api "repos/${R}/pulls/$a" --jq .user.login)" == realtimeroboticsbot ]]
 }
-wait_for "3 PRs by the bot, in one native stack" stacked
+wait_for "3 PRs by the bot, in one native stack (or, with stacks off, chained by their bases)" stacked
 P1=$(pr_for "${S1}"); P2=$(pr_for "${S2}"); P3=$(pr_for "${S3}")
 C1=$(change "${S1}"); C2=$(change "${S2}"); C3=$(change "${S3}")
 echo "  (changes ${C1} ${C2} ${C3} = PRs #${P1} #${P2} #${P3})"
@@ -143,7 +163,7 @@ outdated_only() {  # the suggestion on line 1 is outdated (the line changed); th
 }
 wait_for "the review threads stay on the PR" outdated_only
 (cd "${ME_CLONE}" && git cherry-pick "chain-${RUN}" >/dev/null && git push -q gerrit HEAD:refs/for/main 2>/dev/null)
-rejoined() { [[ "$(me api "repos/${R}/pulls/${P3}" --jq '.stack.size // 0')" == 3 ]] && [[ "$(me api "repos/${R}/pulls/${P3}" --jq .base.ref)" == gerrit/* ]]; }
+rejoined() { [[ "$(stack_size "${P3}")" == 3 ]] && [[ "$(me api "repos/${R}/pulls/${P3}" --jq .base.ref)" == gerrit/* ]]; }
 wait_for "rebasing it rejoins the stack" rejoined
 merge_of_base() { [[ "$(head_commit "${P3}" '.parents | length')" == 2 ]] &&
   [[ "$(head_commit "${P3}" '.commit.message')" == "Patchset 2, rebased"$'\n'* ]] &&
@@ -309,7 +329,7 @@ U1="Restack ${RUN} part 1"; U2="Restack ${RUN} part 2"
 commit "${ME_CLONE}" "restack-${RUN}-1.txt" "${U1}"
 commit "${ME_CLONE}" "restack-${RUN}-2.txt" "${U2}"
 (cd "${ME_CLONE}" && git push -q gerrit HEAD:refs/for/main 2>/dev/null)
-two_restack() { [[ -n "$(pr_for "${U1}")" && -n "$(pr_for "${U2}")" ]] && [[ "$(me api "repos/${R}/pulls/$(pr_for "${U2}")" --jq '.stack.size // 0')" == 2 ]]; }
+two_restack() { [[ -n "$(pr_for "${U1}")" && -n "$(pr_for "${U2}")" ]] && [[ "$(stack_size "$(pr_for "${U2}")")" == 2 ]]; }
 wait_for "a stack of 2 PRs on an older main" two_restack
 H1=$(change "${U1}"); H2=$(change "${U2}"); V1=$(pr_for "${U1}"); V2=$(pr_for "${U2}")
 CID1=$(gerrit "changes/${H1}" | jq -r .change_id); CID2=$(gerrit "changes/${H2}" | jq -r .change_id)
