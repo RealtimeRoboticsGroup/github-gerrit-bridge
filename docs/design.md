@@ -918,7 +918,12 @@ Each side always links to the other, so users can find it.
   `<!-- bridge:links -->` markers. It holds the Gerrit relation chain, top
   first as in Gerrit and shown even for a single change. Each entry links
   to its Gerrit change and its PR, and this PR's own entry links to the
-  current patch set.
+  current patch set. The PR links go through `redirect.github.com`
+  (`[#N](https://redirect.github.com/<owner>/<repo>/pull/N)`): a bare
+  `#N`, or a github.com link, is a reference, which GitHub notes in the
+  linked PR's timeline ("mentioned this pull request"), and every PR's
+  chain lists the others' and is rewritten as the chain changes, so the
+  timelines filled with them (team1868, 2026-11-28).
 - **PR title and description = the commit message, both ways, wherever
   the change started.** The title is the subject, and the description
   (above the block) is the rest, without the `Change-Id`, `Signed-off-by`

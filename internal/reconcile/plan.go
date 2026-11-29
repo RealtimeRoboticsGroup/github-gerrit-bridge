@@ -568,7 +568,7 @@ func MakePlan(s *Snapshot) *Plan {
 				chain = append(chain, e)
 			}
 		}
-		block := linksBlock(c.URL, n, c.PatchSet, chain, note)
+		block := linksBlock(s.Repo, c.URL, n, c.PatchSet, chain, note)
 		if s.GitHubOwned && changeIDPattern.MatchString(c.ChangeID) {
 			// Last, as the commit message's trailer: GitHub's squash and
 			// merge commits take the PR's description (the repository's

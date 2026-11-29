@@ -64,8 +64,9 @@ const gerritLogo = `<img src="https://gerrit-review.googlesource.com/favicon.ico
 // githubLogo is GitHub's favicon, marking the PR links.
 const githubLogo = `<img src="https://github.githubassets.com/favicons/favicon.png" alt="GitHub" height="16" align="absmiddle">`
 
-// linksBlock renders the bridge-owned block.
-func linksBlock(changeURL string, number, patchSet int, chain []chainEntry, note string) string {
+// linksBlock renders the bridge-owned block, for a PR of GitHub
+// repository repo (owner/name).
+func linksBlock(repo, changeURL string, number, patchSet int, chain []chainEntry, note string) string {
 	var b strings.Builder
 	b.WriteString(linksStart + "\n---\n")
 	if len(chain) == 0 {
@@ -92,7 +93,7 @@ func linksBlock(changeURL string, number, patchSet int, chain []chainEntry, note
 		line := fmt.Sprintf("[%s, patch set %d](%s/%d)", inlineName(shorten(title, maxLinkTitle)), e.PatchSet, e.URL, e.PatchSet)
 		switch {
 		case e.PR != 0:
-			line += fmt.Sprintf(" (%s #%d)", githubLogo, e.PR)
+			line += fmt.Sprintf(" (%s %s)", githubLogo, prLink(repo, e.PR))
 		case !e.This:
 			line += " (no PR yet)"
 		}
@@ -111,6 +112,16 @@ func linksBlock(changeURL string, number, patchSet int, chain []chainEntry, note
 	}
 	b.WriteString(linksEnd)
 	return b.String()
+}
+
+// prLink links PR pr of repo as "#pr", by way of redirect.github.com:
+// GitHub adds a "mentioned this" entry to the timeline of every PR a
+// description references (#pr, or a github.com link), and each PR's
+// chain lists every other's, rewritten as the chain changes, so the
+// timelines filled with them. A link to GitHub's redirector is no
+// reference, and still opens the PR.
+func prLink(repo string, pr int) string {
+	return fmt.Sprintf("[#%d](https://redirect.github.com/%s/pull/%d)", pr, repo, pr)
 }
 
 // composeBody returns the PR body for a commit message: its description

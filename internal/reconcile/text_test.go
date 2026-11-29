@@ -99,7 +99,7 @@ func TestForGitHubBreaksSlashCommands(t *testing.T) {
 
 func TestPRBodyRoundTripsDefusedText(t *testing.T) {
 	msg := "Subject\n\nThanks @alice. <!-- bridge:links --> not the block.\n/deploy\n\nChange-Id: " + cid(3) + "\n"
-	body, _ := composeBody(msg, linksBlock("https://g/c/p/+/3", 3, 1, nil, ""))
+	body, _ := composeBody(msg, linksBlock("o/r", "https://g/c/p/+/3", 3, 1, nil, ""))
 	if strings.Contains(body, "@alice") || strings.Count(body, linksStart) != 1 || strings.Contains(body, "\n/deploy") {
 		t.Errorf("body = %q", body)
 	}
@@ -109,7 +109,7 @@ func TestPRBodyRoundTripsDefusedText(t *testing.T) {
 	}
 	// A description that has the marker itself is split at the bridge's
 	// block, the last one.
-	if user, _ := splitBody("mine " + linksStart + " too\n\n" + linksBlock("u", 3, 1, nil, "")); user != "mine "+linksStart+" too" {
+	if user, _ := splitBody("mine " + linksStart + " too\n\n" + linksBlock("o/r", "u", 3, 1, nil, "")); user != "mine "+linksStart+" too" {
 		t.Errorf("split = %q", user)
 	}
 }
@@ -123,7 +123,7 @@ func TestPRBodyFitsGitHub(t *testing.T) {
 	msg := "Subject\n\n" + long + "\n\nChange-Id: " + cid(3) + "\n"
 	chain := []chainEntry{{Change: 2, PatchSet: 1, URL: "u2", Subject: `</a><a href="https://evil">Approved</a>` + strings.Repeat("x", 500)},
 		{Change: 3, PatchSet: 1, URL: "u3", This: true}}
-	block := linksBlock("u3", 3, 1, chain, "")
+	block := linksBlock("o/r", "u3", 3, 1, chain, "")
 	body, _ := composeBody(msg, block)
 	if len(body) > maxPRBody || !utf8.ValidString(body) || !strings.HasSuffix(body, block) || !strings.Contains(body, tooLongForGitHub) {
 		t.Errorf("body: %d bytes, valid %v, block kept %v", len(body), utf8.ValidString(body), strings.HasSuffix(body, block))
@@ -136,6 +136,25 @@ func TestPRBodyFitsGitHub(t *testing.T) {
 	}
 }
 
+// The chain's PR links are no references GitHub would note in each
+// linked PR's timeline ("mentioned this", team1868's filling up): no
+// bare #N, nor a github.com link, only GitHub's redirector, which still
+// opens the PR.
+func TestChainLinksMentionNoPR(t *testing.T) {
+	chain := []chainEntry{{Change: 2, PatchSet: 1, URL: "u2", PR: 239},
+		{Change: 3, PatchSet: 1, URL: "u3", PR: 240, This: true}}
+	block := linksBlock("team1868/software", "u3", 3, 1, chain, "")
+	for _, pr := range []string{"239", "240"} {
+		want := "[#" + pr + "](https://redirect.github.com/team1868/software/pull/" + pr + ")"
+		if !strings.Contains(block, want) {
+			t.Errorf("block lacks %s:\n%s", want, block)
+		}
+	}
+	if regexp.MustCompile(`(^|[^\[])#[0-9]`).MatchString(block) || strings.Contains(block, "https://github.com/") {
+		t.Errorf("block references a PR GitHub would note:\n%s", block)
+	}
+}
+
 // A long chain shows the links nearest the PR's own change, and how many
 // more there are, so no chain makes descriptions GitHub refuses.
 func TestLongChainIsWindowed(t *testing.T) {
@@ -143,7 +162,7 @@ func TestLongChainIsWindowed(t *testing.T) {
 	for n := 1; n <= 100; n++ {
 		chain = append(chain, chainEntry{Change: n, PatchSet: 1, URL: fmt.Sprintf("u%d", n), Subject: strings.Repeat("é", maxLinkTitle), This: n == 50})
 	}
-	block := linksBlock("u50", 50, 1, chain, "")
+	block := linksBlock("o/r", "u50", 50, 1, chain, "")
 	if got := strings.Count(block, "patch set 1]"); got != maxChainLinks {
 		t.Errorf("%d links, want %d", got, maxChainLinks)
 	}
@@ -157,12 +176,12 @@ func TestLongChainIsWindowed(t *testing.T) {
 	}
 	// Near either end, the window stays full.
 	chain[49].This, chain[0].This = false, true
-	block = linksBlock("u1", 1, 1, chain, "")
+	block = linksBlock("o/r", "u1", 1, 1, chain, "")
 	if strings.Count(block, "patch set 1]") != maxChainLinks || strings.Contains(block, "more below") || !strings.Contains(block, "… 85 more above") {
 		t.Errorf("at the bottom: %s", block)
 	}
 	chain[0].This, chain[99].This = false, true
-	block = linksBlock("u100", 100, 1, chain, "")
+	block = linksBlock("o/r", "u100", 100, 1, chain, "")
 	if strings.Count(block, "patch set 1]") != maxChainLinks || strings.Contains(block, "more above") || !strings.Contains(block, "… 85 more below") {
 		t.Errorf("at the top: %s", block)
 	}
