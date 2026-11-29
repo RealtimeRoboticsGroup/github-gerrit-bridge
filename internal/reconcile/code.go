@@ -399,9 +399,7 @@ func (c *Code) export(ctx context.Context, branch string) error {
 				return err
 			}
 			// Withheld, and planned again without them.
-			for _, n := range gr.changes {
-				refused[n] = byGitHub
-			}
+			gr.mark(refused)
 		}
 	}
 	return fmt.Errorf("branch %s did not converge in %d passes", branch, maxPasses)
@@ -500,6 +498,10 @@ func (c *Code) withhold(ctx context.Context, s *Snapshot, branch string, refused
 			continue
 		}
 		why, w := refused[n]
+		if why == leaseMoved {
+			s.Withheld[n] = true // for this reconcile only, unsaid
+			continue
+		}
 		var err error
 		if !w {
 			w, err = c.changesConfig(ctx, branch, ch.Revision, true)
@@ -2492,11 +2494,29 @@ func (e *forkRefused) Error() string {
 
 // githubRefused is a push GitHub refused some changes of, for what they
 // are: the rest went.
-type githubRefused struct{ changes []int }
+// githubRefused is a push GitHub refused some changes of: changes for
+// what they are (push protection, say), moved for a branch that moved
+// since the look (the lease), which wait for the next reconcile, unsaid.
+type githubRefused struct{ changes, moved []int }
 
 func (e *githubRefused) Error() string {
-	return fmt.Sprintf("GitHub refused the push of changes %v", e.changes)
+	return fmt.Sprintf("GitHub refused the push of changes %v (moved since the look: %v)", e.changes, e.moved)
 }
+
+// mark records e's changes in the export's refused set.
+func (e *githubRefused) mark(refused map[int]string) {
+	for _, n := range e.changes {
+		refused[n] = byGitHub
+	}
+	for _, n := range e.moved {
+		refused[n] = leaseMoved
+	}
+}
+
+// leaseMoved marks a change in the export's refused set whose branch
+// moved since the look: left out this time, unsaid; the next look sees
+// where the branch is.
+const leaseMoved = "moved"
 
 // adoptable reports whether pr, open from change ch's branch but not
 // linked to it, may be taken for its PR where GitHub owns the branches:
@@ -2676,7 +2696,7 @@ func (c *Code) applyOne(ctx context.Context, s *Snapshot, a Action) error {
 		}
 		failed := map[string]bool{}      // forks that refused
 		pushed := map[string]time.Time{} // when each push was done
-		var left, rejected []int         // left out: by forks; by GitHub, from the repository
+		var left, rejected, moved []int  // left out: by forks; by GitHub, from the repository; moved under the lease
 		for _, url := range urls {
 			if len(specs[url]) == 0 {
 				continue
@@ -2699,6 +2719,13 @@ func (c *Code) applyOne(ctx context.Context, s *Snapshot, a Action) error {
 						switch {
 						case err1 == nil:
 							trace.Wrote(ctx, fmt.Sprintf("git push %s (change %d)", url, n))
+						case n != 0 && strings.Contains(string(out1), "(stale info)"):
+							// Its branch moved since the look (or the PR the
+							// look read lags it): only it waits, for the
+							// next look; the rest go on (rehearsal #602: one
+							// such branch stopped every push of the branch).
+							c.Logger.Warn("a change's branch moved since the look; left for the next reconcile", "change", n, "out", string(out1))
+							moved = append(moved, n)
 						case n == 0 || !strings.Contains(string(out1), "[remote rejected]"):
 							// No one change's, or not refused for what it is
 							// (a branch moved under the lease, the network):
@@ -2721,7 +2748,7 @@ func (c *Code) applyOne(ctx context.Context, s *Snapshot, a Action) error {
 		}
 		for _, name := range sortedStringKeys(appended) {
 			commit, ap := appended[name], a.Appends[name]
-			if failed[urlOf[name]] || (urlOf[name] == c.GitHubURL && slices.Contains(rejected, ap.Change)) {
+			if failed[urlOf[name]] || (urlOf[name] == c.GitHubURL && (slices.Contains(rejected, ap.Change) || slices.Contains(moved, ap.Change))) {
 				if failed[urlOf[name]] {
 					left = append(left, ap.Change)
 				}
@@ -2747,8 +2774,8 @@ func (c *Code) applyOne(ctx context.Context, s *Snapshot, a Action) error {
 				return err
 			}
 		}
-		if len(rejected) > 0 {
-			return &githubRefused{changes: rejected}
+		if len(rejected) > 0 || len(moved) > 0 {
+			return &githubRefused{changes: rejected, moved: moved}
 		}
 		if len(left) > 0 {
 			return &forkRefused{changes: left}

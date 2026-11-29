@@ -5209,3 +5209,67 @@ func TestLaggingPRsBranchIsReadFromGit(t *testing.T) {
 		}
 	}
 }
+
+// One change's branch moved since the look (a push meanwhile, or a PR the
+// look read lagging its branch): its push fails its lease, and only it
+// waits, unsaid, for the next look; the other changes are pushed
+// (rehearsal #602: one such branch stopped every push of the branch).
+func TestPushLeavesOnlyTheChangeWhoseBranchMoved(t *testing.T) {
+	s := newSites(t)
+	ctx := context.Background()
+	c, _ := s.code(ctx)
+	m0 := s.commit("", "a.txt", "a\n", "base")
+	s.push("gerrit.git", m0, "refs/heads/main")
+	s.push("github.git", m0, "refs/heads/main")
+	old := s.commit(m0, "x.txt", "1\n", "One, old")
+	moved := s.commit(m0, "x.txt", "1b\n", "One, pushed meanwhile")
+	s.push("github.git", moved, "refs/heads/gerrit/"+cid(1))
+	one := s.commit(m0, "x.txt", "1c\n", "One\n\nChange-Id: "+cid(1)+"\n")
+	two := s.commit(m0, "y.txt", "2\n", "Two\n\nChange-Id: "+cid(2)+"\n")
+	for i, rev := range []string{one, two, old} {
+		s.push("gerrit.git", rev, fmt.Sprintf("refs/heads/tmp%d", i))
+	}
+	s.git("m.git", "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/gerrit/heads/*")
+	snap := &Snapshot{Branch: "main", DefaultBranch: "main", Changes: map[int]*GerritChange{
+		1: {Number: 1, ChangeID: cid(1), Status: "NEW"}, 2: {Number: 2, ChangeID: cid(2), Status: "NEW"}}}
+	a := Action{Kind: PushBranches,
+		Refs:   map[string]string{"gerrit/" + cid(1): one, "gerrit/" + cid(2): two},
+		Leases: map[string]string{"gerrit/" + cid(1): old, "gerrit/" + cid(2): ""}}
+	err := c.applyOne(ctx, snap, a)
+	var gr *githubRefused
+	if !errors.As(err, &gr) || !slices.Equal(gr.moved, []int{1}) || len(gr.changes) != 0 {
+		t.Fatalf("push: %v, want change 1 left as moved", err)
+	}
+	if got := s.ref("github.git", "refs/heads/gerrit/"+cid(2)); got != two {
+		t.Errorf("change 2 not pushed: %s", short(got))
+	}
+	if got := s.ref("github.git", "refs/heads/gerrit/"+cid(1)); got != moved {
+		t.Errorf("change 1's branch = %s, want it left at %s", short(got), short(moved))
+	}
+	refused := map[int]string{}
+	gr.mark(refused)
+	if refused[1] != leaseMoved {
+		t.Errorf("refused %v, want change 1 left as moved", refused)
+	}
+	// Appended to its history (the usual new patch set), the same.
+	three := s.commit(m0, "x.txt", "1d\n", "One again\n\nChange-Id: "+cid(1)+"\n")
+	s.push("gerrit.git", three, "refs/heads/tmp9")
+	s.git("m.git", "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/gerrit/heads/*")
+	a = Action{Kind: PushBranches, Refs: map[string]string{}, Leases: map[string]string{"gerrit/" + cid(1): old},
+		Appends: map[string]Append{"gerrit/" + cid(1): {Change: 1, PatchSet: 2, Revision: three, Onto: old, Lease: old}}}
+	if err := c.applyOne(ctx, snap, a); !errors.As(err, &gr) || !slices.Equal(gr.moved, []int{1}) {
+		t.Fatalf("append: %v, want change 1 left as moved", err)
+	}
+	if st, _ := c.Store.Load(ctx, 1); len(st.Revisions) != 0 {
+		t.Errorf("recorded %+v for a push that did not happen", st.Revisions)
+	}
+	// Withheld for this reconcile only, with no notice.
+	snap2 := &Snapshot{Branch: "main", DefaultBranch: "main", Changes: map[int]*GerritChange{1: {Number: 1, ChangeID: cid(1), Status: "NEW", Revision: one, PatchSet: 1}},
+		State: map[int]*state.Change{}}
+	if err := c.withhold(ctx, snap2, "main", map[int]string{1: leaseMoved}); err != nil {
+		t.Fatal(err)
+	}
+	if !snap2.Withheld[1] || len(s.reviewMsgs[1]) != 0 {
+		t.Errorf("withheld %v, notices %q: want left out, unsaid", snap2.Withheld[1], s.reviewMsgs[1])
+	}
+}
