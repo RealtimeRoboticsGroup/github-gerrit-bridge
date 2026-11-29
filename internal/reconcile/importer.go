@@ -343,9 +343,14 @@ func (im *Importer) Import(ctx context.Context, branch string) error {
 		if !strings.HasPrefix(pr.Base.Ref, frozenPrefix) {
 			continue
 		}
-		b, err := im.logicalBase(ctx, branch, pr.Number)
+		b, untraced, err := im.logicalBase(ctx, branch, pr.Number, pr.Base.Ref)
 		if err != nil {
 			return err
+		}
+		if untraced {
+			im.Logger.Info("not importing a PR on a frozen base whose parent is in no open change nor on the branch: rebase it in Gerrit",
+				"pr", pr.Number, "base", pr.Base.Ref)
+			im.setSync(ctx, pr, "pending", "Not imported: below it is no open change, nor "+branch+". Rebase its change in Gerrit", "")
 		}
 		baseOf[pr.Number] = b
 	}
@@ -1875,35 +1880,48 @@ func githubCredEnv(ctx context.Context, gh *github.Client) ([]string, error) {
 	return gitmirror.CredentialEnv("https://github.com", "x-access-token", tok), nil
 }
 
-// logicalBase is the branch a PR on a frozen base belongs on: the head of
-// the change that its last imported Gerrit commit's parent belongs to, or
-// the target branch.
-func (im *Importer) logicalBase(ctx context.Context, branch string, pr int) (string, error) {
+// logicalBase is the branch a PR on frozen base base belongs on: the head
+// of the open change that its last imported Gerrit commit's parent
+// belongs to, or the target branch if that parent is on it. Otherwise,
+// base itself, which places it on no layer: on the target branch, its
+// squash would sit on its merge base with the branch and take in every
+// commit between, others' code (team1868 #210's patch set 6, on a base
+// frozen below the abandoned change 35). untraced says that parent is
+// in no open change and not on the branch; without it, base is for not
+// knowing yet (no Gerrit commit recorded, or not fetched).
+func (im *Importer) logicalBase(ctx context.Context, branch string, pr int, base string) (b string, untraced bool, err error) {
 	n := im.Store.ChangeForPR(pr)
 	if n == 0 {
-		return branch, nil
+		return base, false, nil
 	}
 	st, err := im.Store.Load(ctx, n)
 	if err != nil || len(st.Revisions) == 0 {
-		return branch, err
+		return base, false, err
 	}
 	out, err := im.Mirror.Git(ctx, nil, "rev-parse", st.Revisions[len(st.Revisions)-1].GerritSHA+"^")
 	if err != nil {
-		return branch, nil // objects not here yet; treat as on the branch
+		return base, false, nil // objects not here yet: next time
 	}
 	parent := strings.TrimSpace(string(out))
 	for _, m := range im.Store.ChangesOnBranch(branch) {
 		pst, err := im.Store.Load(ctx, m)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		for _, r := range pst.Revisions {
 			if r.GerritSHA == parent && pst.State.Lifecycle == "NEW" {
-				return pst.State.HeadBranch, nil
+				return pst.State.HeadBranch, false, nil
 			}
 		}
 	}
-	return branch, nil
+	if _, err := im.Mirror.Git(ctx, nil, "merge-base", "--is-ancestor", parent, "refs/remotes/gerrit/heads/"+branch); err != nil {
+		var ge *gitmirror.Error
+		if errors.As(err, &ge) && ge.Stderr == "" {
+			return base, true, nil // exit 1: not on the branch
+		}
+		return "", false, err
+	}
+	return branch, false, nil
 }
 
 // lacksSignOff reports whether commit's message has no Signed-off-by.

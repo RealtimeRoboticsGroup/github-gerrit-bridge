@@ -1151,9 +1151,18 @@ func TestPushMergingInAnotherBranchIsTheBridges(t *testing.T) {
 
 // brt owns change 1, which austin's change 2 sits on, so CI does not
 // build change 2 without a retest. brt abandons change 1: PR 20 goes on a
-// frozen base, and the importer squashes austin's next push onto main,
-// with brt's code folded in: not austin's to upload (eighth audit).
-func TestPushOverAnAbandonedChangeBelowIsTheBridges(t *testing.T) {
+// frozen base, and austin's next push is not imported: squashed onto
+// main, it would fold brt's code in (eighth audit: not austin's to
+// upload; team1868 #210's patch set 6 folded in #204-#209 so). Its
+// gerrit/sync says to rebase the change in Gerrit. Once change 1 is on
+// main (merged, say), the push is imported on it, its own code alone.
+func TestPushOverAnAbandonedChangeBelowIsNotImported(t *testing.T) {
+	for _, onMain := range []bool{false, true} {
+		pushOverAChangeBelow(t, onMain)
+	}
+}
+
+func pushOverAChangeBelow(t *testing.T, onMain bool) {
 	s, im, up, _, g, ids := gerritBornWorld(t, true)
 	ctx := context.Background()
 	r := s.changes[1].Revisions[g[0]]
@@ -1179,15 +1188,26 @@ func TestPushOverAnAbandonedChangeBelowIsTheBridges(t *testing.T) {
 	s.push("github.git", h, "refs/heads/gerrit/"+ids[1])
 	s.pulls[20].Head.SHA = h
 	s.webhookPush(im.Pushers, 20, "austin")
+	if onMain {
+		s.push("gerrit.git", g[0], "refs/heads/main")
+	}
+	// The mirror has Gerrit's commits, as after any reconcile.
+	s.git("m.git", "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/gerrit/heads/*", "+refs/changes/*:refs/changes/*")
 	if err := im.Import(ctx, "main"); err != nil {
 		t.Fatal(err)
 	}
-	if len(up.uploads) != 1 {
-		t.Fatalf("uploads = %v, want one", up.uploads)
+	if onMain {
+		ps := s.changes[2].CurrentRevision
+		if len(up.uploads) != 1 || strings.Contains(s.git("m.git", "diff", "--name-only", ps+"^", ps), "one.txt") {
+			t.Errorf("change 1 on main: uploads %v, want one with only change 2's code", up.uploads)
+		}
+		return
 	}
-	ps := s.changes[2].CurrentRevision
-	if strings.HasPrefix(up.uploads[0], "austin ") && strings.Contains(s.git("m.git", "diff", "--name-only", ps+"^", ps), "one.txt") {
-		t.Errorf("uploaded as austin with brt's one.txt folded into the diff: %v", up.uploads)
+	if len(up.uploads) != 0 {
+		t.Fatalf("uploads = %v, want none", up.uploads)
+	}
+	if st := s.statuses[h]; len(st) == 0 || st[len(st)-1].State != "pending" || !strings.Contains(st[len(st)-1].Description, "Rebase its change in Gerrit") {
+		t.Errorf("gerrit/sync on the push: %+v", st)
 	}
 }
 
