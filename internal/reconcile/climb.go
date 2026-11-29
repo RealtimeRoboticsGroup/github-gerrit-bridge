@@ -81,6 +81,7 @@ func (c *Commands) climb(ctx context.Context, n int, ic github.IssueComment, top
 		st      *state.Change
 		want    string // the PR head that is its change's current patch set
 		message string // that patch set's commit message
+		seenGH  string // the PR head the commenter saw
 	}
 	var ls []layer
 	for _, num := range layers {
@@ -100,14 +101,14 @@ func (c *Commands) climb(ctx context.Context, n int, ic github.IssueComment, top
 		if lst.State.Branch != st.State.Branch || !changeIDPattern.MatchString(lst.State.ChangeID) {
 			return stop("#%d, below it, is not a change for `%s` the bridge knows. Merge it first.", num, st.State.Branch)
 		}
-		want, message, why, err := c.layerSeen(ctx, ln, lst, ic.CreatedAt)
+		want, message, seenGH, why, err := c.layerSeen(ctx, ln, lst, ic.CreatedAt)
 		if err != nil {
 			return "", err
 		}
 		if why != "" {
 			return stop("#%d %s", num, why)
 		}
-		ls = append(ls, layer{pr: num, n: ln, st: lst, want: want, message: message})
+		ls = append(ls, layer{pr: num, n: ln, st: lst, want: want, message: message, seenGH: seenGH})
 	}
 
 	// The bottom, once GitHub has it on the branch, at the head that is
@@ -158,7 +159,7 @@ func (c *Commands) climb(ctx context.Context, n int, ic github.IssueComment, top
 	case b.want == "" || pr.Head.SHA != b.want:
 		return waitOn("its head on GitHub to be imported into Gerrit")
 	}
-	pending, err := c.checksPending(ctx, pr.Head.SHA)
+	pending, err := c.checksPending(ctx, pr.Head.SHA, b.seenGH)
 	if err != nil {
 		return "", err
 	}
@@ -183,21 +184,22 @@ func (c *Commands) climb(ctx context.Context, n int, ic github.IssueComment, top
 // layerSeen checks that change n (state st) is still at code a /submit
 // written at at saw: why says what changed if not. want is the PR head
 // that is its current patch set ("" until GitHub's has been imported),
-// and message that patch set's commit message.
-func (c *Commands) layerSeen(ctx context.Context, n int, st *state.Change, at time.Time) (want, message, why string, err error) {
+// message that patch set's commit message, and seenGH the PR head that
+// was the patch set the commenter saw.
+func (c *Commands) layerSeen(ctx context.Context, n int, st *state.Change, at time.Time) (want, message, seenGH, why string, err error) {
 	pss, err := c.Submitter.PatchSets(ctx, n)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
 	// The newest patch set on GitHub a minute before the comment.
 	cutoff, seen := at.Add(-minSeen), 0
 	for _, r := range st.Revisions {
 		if !r.Found && !r.At.After(cutoff) && r.PatchSet > seen {
-			seen = r.PatchSet
+			seen, seenGH = r.PatchSet, r.GitHubSHA
 		}
 	}
 	if seen == 0 {
-		return "", "", "was not on GitHub when you wrote it. Post /submit again.", nil
+		return "", "", "", "was not on GitHub when you wrote it. Post /submit again.", nil
 	}
 	var cur PatchSet
 	for _, ps := range pss {
@@ -209,33 +211,51 @@ func (c *Commands) layerSeen(ctx context.Context, n int, st *state.Change, at ti
 		}
 	}
 	if cur.Number < seen {
-		return "", "", "has fewer patch sets in Gerrit than the bridge has seen (see its log).", nil
+		return "", "", "", "has fewer patch sets in Gerrit than the bridge has seen (see its log).", nil
 	}
 	for _, r := range st.Revisions {
 		if r.GerritSHA == cur.Rev && !r.Found {
 			want = r.GitHubSHA
 		}
 	}
-	return want, cur.Message, why, nil
+	return want, cur.Message, seenGH, why, nil
 }
 
-// checksPending reports whether any check on commit sha is not done yet.
-func (c *Commands) checksPending(ctx context.Context, sha string) (bool, error) {
-	runs, err := c.GitHub.CheckRuns(ctx, sha)
-	if err != nil {
-		return false, err
-	}
-	for _, r := range runs {
-		if r.Status != "completed" {
-			return true, nil
+// checksPending reports whether any check on commit sha is not done yet,
+// or not even there: every check commit before had (the head the
+// commenter saw) must have run on sha too. CI starts on a new head
+// only as GitHub gets to it, and none yet is not all passed.
+func (c *Commands) checksPending(ctx context.Context, sha, before string) (bool, error) {
+	names := func(sha string) (map[string]bool, bool, error) {
+		runs, err := c.GitHub.CheckRuns(ctx, sha)
+		if err != nil {
+			return nil, false, err
 		}
+		statuses, err := c.GitHub.Statuses(ctx, sha)
+		if err != nil {
+			return nil, false, err
+		}
+		have, pending := map[string]bool{}, false
+		for _, r := range runs {
+			have["check "+r.Name] = true
+			pending = pending || r.Status != "completed"
+		}
+		for _, s := range statuses {
+			have["status "+s.Context] = true
+			pending = pending || s.State == "pending"
+		}
+		return have, pending, nil
 	}
-	statuses, err := c.GitHub.Statuses(ctx, sha)
+	have, pending, err := names(sha)
+	if err != nil || pending || before == "" || before == sha {
+		return pending, err
+	}
+	had, _, err := names(before)
 	if err != nil {
 		return false, err
 	}
-	for _, s := range statuses {
-		if s.State == "pending" {
+	for name := range had {
+		if !have[name] {
 			return true, nil
 		}
 	}

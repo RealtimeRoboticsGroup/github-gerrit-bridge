@@ -252,3 +252,28 @@ func TestCommandMemosAreForgotten(t *testing.T) {
 		t.Error("a recent command is forgotten")
 	}
 }
+
+// CI starts on GitHub's rebase of the next PR only as GitHub gets to it:
+// a head with none of the checks the head the commenter saw had is not
+// all passed. The /submit waits for each of them there, then merges.
+func TestSubmitClimbWaitsForEveryCheckOnTheNewHead(t *testing.T) {
+	c, h, sub, m := climbEnv(t)
+	ctx := context.Background()
+	h.checkRuns = map[string][]github.CheckRun{"sha2": {{Name: "build", Status: "completed", Conclusion: "success"},
+		{Name: "lint", Status: "completed", Conclusion: "success"}}}
+	if err := c.Run(ctx, 5); !isLater(err) || len(m.calls) != 1 {
+		t.Fatalf("%v, merges %d", err, len(m.calls))
+	}
+	restacked(c, h, sub, "TRIVIAL_REBASE")
+	if err := c.Run(ctx, 5); !isLater(err) || len(m.calls) != 1 {
+		t.Fatalf("no checks yet on gh3: %v, merges %d, want waiting", err, len(m.calls))
+	}
+	h.checkRuns["gh3"] = []github.CheckRun{{Name: "build", Status: "completed", Conclusion: "success"}}
+	if err := c.Run(ctx, 5); !isLater(err) || len(m.calls) != 1 {
+		t.Fatalf("lint not yet on gh3: %v, merges %d, want waiting", err, len(m.calls))
+	}
+	h.checkRuns["gh3"] = append(h.checkRuns["gh3"], github.CheckRun{Name: "lint", Status: "completed", Conclusion: "success"})
+	if err := c.Run(ctx, 5); err != nil || len(m.calls) != 2 || m.calls[1].SHA != "gh3" {
+		t.Errorf("%v, merges %+v, want #1 merged at gh3", err, m.calls)
+	}
+}
