@@ -614,3 +614,21 @@ func TestSubmitClimbWithoutStacksOnlyOverOpenChanges(t *testing.T) {
 		}
 	}
 }
+
+// A GitHub-born layer on a frozen base is its author's to bring up to
+// date on GitHub, which the climb's reply says, not to rebase it in
+// Gerrit (only its owner may there).
+func TestSubmitClimbWithoutStacksFrozenGitHubBornSaysWhatItsAuthorDoes(t *testing.T) {
+	c, h, _, m := noStacksClimbEnv(t)
+	ctx := context.Background()
+	st, _ := c.Store.Load(ctx, 5)
+	st.State.Origin = "github"
+	c.Store.Save(ctx, 5, st, "github-born")
+	h.base = frozenPrefix + cid(5)
+	if err := c.Run(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	if last := h.ics[len(h.ics)-1].Body; len(m.calls) != 0 || !strings.Contains(last, "Its author can bring it up to date on GitHub") || strings.Contains(last, "Rebase it in Gerrit") {
+		t.Errorf("merges %+v, reply %q", m.calls, last)
+	}
+}

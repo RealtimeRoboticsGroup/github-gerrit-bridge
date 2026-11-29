@@ -191,6 +191,25 @@ func (s *Snapshot) restackingOnto(pr *github.PullRequest, parent string, mirrore
 	return false
 }
 
+// frozenNote is the note on a frozen PR (rule 2): what it is, and how its
+// change gets up to date, which for a GitHub-born one, without stacks, is
+// its author's to do on GitHub (only a change's owner may rebase it in
+// Gerrit where GitHub owns the branches, and nothing restacks it).
+func frozenNote(s *Snapshot, born bool, parent string) string {
+	switch {
+	case !s.NoStacks:
+		return "⚠️ This change is based on an outdated or unmerged parent, so this PR is diffed against that exact commit and is not in the stack. Rebase it in Gerrit to rejoin the stack."
+	case born && s.onMerged(parent):
+		return fmt.Sprintf("⚠️ The PR below this one merged, so this PR is diffed against the exact commit it was based on. To bring it up to date, "+
+			"change this PR's base to `%s` and merge `%s` into its branch (GitHub's Update branch).", forGitHub(s.Branch), forGitHub(s.Branch))
+	case born:
+		return "⚠️ The change below this one has moved on, so this PR is diffed against the exact commit it was based on. To bring it up to date, " +
+			"rebase its branch onto the PR below it, or rebase its change in Gerrit."
+	default:
+		return "⚠️ This change is based on an outdated or unmerged parent, so this PR is diffed against that exact commit. Rebase it in Gerrit to bring it up to date."
+	}
+}
+
 // onMerged reports whether parent is a patch set of a merged change.
 func (s *Snapshot) onMerged(parent string) bool {
 	for m, st := range s.State {
@@ -602,7 +621,7 @@ func MakePlan(s *Snapshot) *Plan {
 			d.FrozenAt = ghParent
 			d.Base = d.Frozen
 			refs[d.Frozen] = ghParent
-			note = "⚠️ This change is based on an outdated or unmerged parent, so this PR is diffed against that exact commit and is not in the stack. Rebase it in Gerrit to rejoin the stack."
+			note = frozenNote(s, born, c.Parent)
 		}
 		pr := prFor[n]
 		if pr != nil {

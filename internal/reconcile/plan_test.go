@@ -1863,5 +1863,33 @@ func TestNoStacksAuthorMovedGitHubBornIsLeftOnTheBranch(t *testing.T) {
 		if onMain := w.prs[50].Base.Ref == "main"; onMain != tc.onMain {
 			t.Errorf("%+v: #50 based on %s", tc, w.prs[50].Base.Ref)
 		}
+		// Frozen, its note says what its author does (frozenNote).
+		if tc.noStacks && !tc.onMain && !strings.Contains(w.prs[50].Body, "change this PR's base to `main`") {
+			t.Errorf("%+v: frozen #50's description %q", tc, w.prs[50].Body)
+		}
+	}
+}
+
+// A frozen PR's note says how its change gets up to date, by who can do
+// it: with stacks off, a Gerrit-born one is rebased in Gerrit; a
+// GitHub-born one is its author's to move on GitHub (only its owner may
+// rebase it in Gerrit where GitHub owns the branches), onto main once the
+// PR below merged.
+func TestFrozenNoteSaysWhoCanFixIt(t *testing.T) {
+	s := &Snapshot{Branch: "main", State: map[int]*state.Change{1: {State: state.ChangeState{Lifecycle: "MERGED"},
+		Revisions: []state.Revision{{GerritSHA: "merged-ps"}}}}, Changes: map[int]*GerritChange{}}
+	for _, tc := range []struct {
+		noStacks, born bool
+		parent, says   string
+	}{
+		{false, false, "x", "rejoin the stack"},
+		{true, false, "x", "Rebase it in Gerrit to bring it up to date"},
+		{true, true, "merged-ps", "change this PR's base to `main` and merge `main` into its branch"},
+		{true, true, "x", "rebase its branch onto the PR below it"},
+	} {
+		s.NoStacks = tc.noStacks
+		if got := frozenNote(s, tc.born, tc.parent); !strings.Contains(got, tc.says) || (tc.noStacks && strings.Contains(got, "stack")) {
+			t.Errorf("%+v: %q", tc, got)
+		}
 	}
 }

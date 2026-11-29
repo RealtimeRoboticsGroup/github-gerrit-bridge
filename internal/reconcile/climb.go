@@ -272,7 +272,18 @@ func (c *Commands) chainBelow(ctx context.Context, top *github.PullRequest, bran
 			return layers, "", nil
 		}
 		if strings.HasPrefix(base, frozenPrefix) {
-			return nil, fmt.Sprintf("#%d is on a frozen base (`%s`), the change below it having moved on in Gerrit. Rebase it in Gerrit.", pr.Number, forGitHub(base)), nil
+			how := "Rebase it in Gerrit."
+			if n := c.Store.ChangeForPR(pr.Number); n != 0 {
+				if st, err := c.Store.Load(ctx, n); err != nil {
+					return nil, "", err
+				} else if st.State.Origin == "github" {
+					// Its author's to move: only a change's owner may
+					// rebase it in Gerrit where GitHub owns the branches.
+					how = fmt.Sprintf("Its author can bring it up to date on GitHub: if the PR below it merged, change its base to `%s` and merge `%s` into its branch; "+
+						"otherwise rebase its branch onto the PR below it.", forGitHub(branch), forGitHub(branch))
+				}
+			}
+			return nil, fmt.Sprintf("#%d is on a frozen base (`%s`), the change below it having moved on. %s", pr.Number, forGitHub(base), how), nil
 		}
 		n, err := c.changeForHead(ctx, branch, base)
 		if err != nil {
