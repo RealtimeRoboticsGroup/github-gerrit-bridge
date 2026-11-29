@@ -23,6 +23,9 @@ BRT_CLONE=${HOME}/local/bridge-play-${R##*/}-brt
 GH=${GH:-${HOME}/bin/gh}
 RUN=$(date +%H%M%S)
 TIMEOUT=${TIMEOUT:-240}
+# Whether the bridge under test puts chains in GitHub's stacks: its
+# github.stacks (docs/no-stacks.md). The stack steps check either.
+STACKS=${BRIDGE_TEST_STACKS:-true}
 
 PASSED=0
 FAILED=0
@@ -333,8 +336,13 @@ N7a=$(pr_for "${S7a}"); N7b=$(pr_for "${S7b}")
 both() { C7a=$(change "${S7a}"); C7b=$(change "${S7b}"); [[ -n "${C7a}" && -n "${C7b}" ]]; }
 wait_for "PRs #${N7a} and #${N7b} become changes" both
 C7a=$(change "${S7a}"); C7b=$(change "${S7b}")
-stacked() { [[ "$(pr "${N7b}" .stack.size)" == 2 ]]; }
-wait_for "the bridge stacks them" stacked
+if [[ "${STACKS}" == true ]]; then
+  stacked() { [[ "$(pr "${N7b}" .stack.size)" == 2 ]]; }
+  wait_for "the bridge stacks them" stacked
+else
+  unstacked() { [[ "$(pr "${N7b}" .base.ref)" == "gh-${RUN}-7a" && "$(pr "${N7b}" .stack)" == null ]]; }
+  wait_for "the top is based on the bottom's branch, in no stack (github.stacks false)" unstacked
+fi
 both_built() { check_run "$(pr "${N7a}" .head.sha)" build success && check_run "$(pr "${N7b}" .head.sha)" build success; }
 wait_for "both build" both_built
 read_it
@@ -348,14 +356,25 @@ M7a=$(pr "${N7a}" .merge_commit_sha)
 wait_for "change ${C7a} is merged" merged_at "${C7a}" "${M7a}"
 check "the top, PR #${N7b}, is still open (only the bottom merged)" test "$(pr "${N7b}" .state)" == open
 on_main() { [[ "$(pr "${N7b}" .base.ref)" == main ]]; }
-wait_for "the top is now based on main" on_main
-# GitHub keeps the merged bottom in the stack, below the top (team1868
-# #200): the top is the bottom now all the same.
-check "GitHub lists the top second in its stack" test "$(pr "${N7b}" .stack.position)" == 2
-# GitHub rebases it onto the bottom's squash; its API can show the old
-# head for 20 minutes after (seen 2026-11-28).
 built7b() { local h; h=$(pr "${N7b}" .head.sha); [[ "${h}" != "${OLD7b}" ]] && check_run "${h}" build success; }
-TIMEOUT=2400 wait_for "GitHub rebases the top, and it builds again" built7b
+if [[ "${STACKS}" == true ]]; then
+  wait_for "the top is now based on main" on_main
+  # GitHub keeps the merged bottom in the stack, below the top (team1868
+  # #200): the top is the bottom now all the same.
+  check "GitHub lists the top second in its stack" test "$(pr "${N7b}" .stack.position)" == 2
+  # GitHub rebases it onto the bottom's squash; its API can show the old
+  # head for 20 minutes after (seen 2026-11-28).
+  TIMEOUT=2400 wait_for "GitHub rebases the top, and it builds again" built7b
+else
+  # Nobody restacks a GitHub-born layer (docs/no-stacks.md: its branch
+  # is its author's, and Gerrit decides): it is rebased in Gerrit, as
+  # anyone would, which the bridge appends to the author's branch.
+  sleep 30
+  check "the top is left where it was (the bridge does not rebase a GitHub-born change)" test "$(pr "${N7b}" .head.sha)" == "${OLD7b}"
+  gerrit_as AustinSchuh POST "changes/${C7b}/rebase" '{}' >/dev/null
+  wait_for "rebased in Gerrit, the top is based on main" on_main
+  wait_for "and it builds again" built7b
+fi
 read_it
 me api "repos/${R}/issues/${N7b}/comments" -f body="/submit" --silent
 merged7b() { [[ "$(pr "${N7b}" .merged)" == true ]]; }
@@ -374,8 +393,17 @@ F7="climb-${RUN}.txt"
 mirrored7() { [[ -n "$(pr_for "Climb $1 ${RUN}")" ]]; }
 for l in A B C; do wait_for "change ${l} becomes a PR" mirrored7 $l; done
 N7A=$(pr_for "Climb A ${RUN}"); N7B=$(pr_for "Climb B ${RUN}"); N7C=$(pr_for "Climb C ${RUN}")
-stacked3() { [[ "$(pr "${N7C}" .stack.size)" == 3 ]]; }
-wait_for "the bridge stacks them" stacked3
+if [[ "${STACKS}" == true ]]; then
+  stacked3() { [[ "$(pr "${N7C}" .stack.size)" == 3 ]]; }
+  wait_for "the bridge stacks them" stacked3
+else
+  chained3() {
+    [[ "$(pr "${N7A}" .base.ref)" == main && "$(pr "${N7B}" .base.ref)" == "$(pr "${N7A}" .head.ref)" &&
+       "$(pr "${N7C}" .base.ref)" == "$(pr "${N7B}" .head.ref)" ]] || return 1
+    for n in "${N7A}" "${N7B}" "${N7C}"; do [[ "$(pr "$n" .stack)" == null ]] || return 1; done
+  }
+  wait_for "each on the branch of the one below, in no stack (github.stacks false)" chained3
+fi
 built3() { for n in "${N7A}" "${N7B}" "${N7C}"; do check_run "$(pr "$n" .head.sha)" build success || return 1; done; }
 wait_for "all three build" built3
 # GitHub merges a stacked PR only with an approval (no owner bypass).
@@ -401,6 +429,18 @@ clean_msg() {
 }
 for n in "${N7A}" "${N7B}" "${N7C}"; do check "#${n}'s squash ends with its Change-Id and sign-off" clean_msg "$n"; done
 check "each as AustinSchuh" test "$(for n in "${N7A}" "${N7B}" "${N7C}"; do pr "$n" .merged_by.login; done | sort -u)" == AustinSchuh
+# How long each layer took after the one below merged (to compare runs,
+# with stacks and without).
+for pair in "${N7A}:${N7B}" "${N7B}:${N7C}"; do
+  below=${pair%%:*} above=${pair##*:}
+  echo "  timing: #${above} merged $(( $(date -d "$(pr "${above}" .merged_at)" +%s) - $(date -d "$(pr "${below}" .merged_at)" +%s) ))s after #${below}"
+done
+if [[ "${STACKS}" != true ]]; then
+  # The climb rebased each layer above the bottom once, alone (no
+  # rebase of the whole chain after every merge).
+  ps_of() { gerrit "changes/$(change "$1")?o=ALL_REVISIONS" | jq -r '[.revisions[]._number] | max'; }
+  check "B and C were each rebased once" test "$(ps_of "Climb B ${RUN}")$(ps_of "Climb C ${RUN}")" == 22
+fi
 wait_for "Gerrit's main follows" followed main
 for l in A B C; do
   C7l=$(change "Climb ${l} ${RUN}")
