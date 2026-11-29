@@ -64,6 +64,11 @@ github:
   # Gerrit"). Default: the bridge's Gerrit account.
   # committer_name: Gerrit
   # committer_email: gerrit@example.com
+  # Put relation chains in GitHub's native stacks (default true). False
+  # makes none, dissolves the bridge's own, and where GitHub owns the
+  # branch, rebases in Gerrit what stood on a merged change, which needs
+  # Rebase on refs/heads/* for the bridge's group (docs/no-stacks.md).
+  # stacks: false
   # People can link their GitHub account at <public_url>/github/link, so
   # their Gerrit comments, replies and Code-Review votes are posted on
   # GitHub as them. A GitHub App with Pull requests and Issues read &

@@ -73,6 +73,9 @@ type Code struct {
 	// GitHubOwned says GitHub owns the target branches (design §3.1):
 	// PRs merge there, and Gerrit's branches follow GitHub's.
 	GitHubOwned bool
+	// NoStacks puts Gerrit-born chains in no GitHub stack
+	// (docs/no-stacks.md; github.stacks false).
+	NoStacks bool
 	// Publishable, where GitHub owns the branches, reports whether a
 	// Gerrit account's linked GitHub account may push to the repository
 	// (known is false if that cannot be told). Only their patch sets
@@ -1304,6 +1307,7 @@ func (c *Code) observe(ctx context.Context, branch string, refused map[int]strin
 		State:       map[int]*state.Change{},
 		Repo:        c.GitHub.Owner + "/" + c.GitHub.Repo,
 		GitHubOwned: c.GitHubOwned,
+		NoStacks:    c.NoStacks,
 	}
 	infos, err := c.Gerrit.QueryChanges(ctx,
 		"project:"+gerrit.QueryString(c.Project)+" branch:"+gerrit.QueryString(branch)+" status:open",

@@ -523,6 +523,7 @@ func run(configPath string, dryRun bool, logger *slog.Logger) error {
 	// hour per commenter.
 	commands.Replies = &reconcile.Budget{N: 20, Per: time.Hour}
 	setMode(cfg.GitHubOwned(), code, comments, commands, checks)
+	code.NoStacks = !cfg.GitHub.UseStacks()
 	// A waiting /submit hints the importer at PR heads GitHub's branches
 	// have before its PRs show them, and asks for the PR's sync.
 	commands.Hints = &reconcile.HeadHints{}

@@ -122,7 +122,15 @@ type GitHub struct {
 	// /github/link, so their Gerrit comments, replies and Code-Review
 	// votes are posted on GitHub as them (design §7.2).
 	UserApp *UserApp `yaml:"user_app"`
+	// Stacks puts Gerrit-born relation chains in GitHub's native stacks
+	// (default true). False makes none and dissolves the bridge's own;
+	// where GitHub owns the branch, the bridge then rebases in Gerrit what
+	// stood on a merged change (docs/no-stacks.md).
+	Stacks *bool `yaml:"stacks"`
 }
+
+// UseStacks is Stacks, true if unset.
+func (g GitHub) UseStacks() bool { return g.Stacks == nil || *g.Stacks }
 
 // UserApp is the GitHub App people authorize to post as them: Pull
 // requests and Issues read & write, installed on the repository.

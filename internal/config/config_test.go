@@ -413,3 +413,16 @@ func TestEmptyNeverGroupsKeyMeansNone(t *testing.T) {
 		t.Errorf("default shared: %q %v", c.Identity.NeverGroups, err)
 	}
 }
+
+// github.stacks is true unless set false (docs/no-stacks.md).
+func TestStacks(t *testing.T) {
+	for in, want := range map[string]bool{"": true, "  stacks: true\n": true, "  stacks: false\n": false} {
+		c, err := Parse([]byte(full + in))
+		if err != nil {
+			t.Fatalf("%q: %v", in, err)
+		}
+		if got := c.GitHub.UseStacks(); got != want {
+			t.Errorf("%q: UseStacks() = %v, want %v", in, got, want)
+		}
+	}
+}

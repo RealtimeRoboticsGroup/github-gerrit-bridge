@@ -65,6 +65,10 @@ type Snapshot struct {
 	// change merges in Gerrit only when GitHub's branch brings in a commit
 	// with its Change-Id, and nothing makes its PR show merged.
 	GitHubOwned bool
+	// NoStacks: Gerrit-born chains are in no GitHub stack (docs/no-stacks.md,
+	// github.stacks false). The bridge's own stacks are dissolved; those
+	// with a GitHub-born PR in them are left as they are.
+	NoStacks bool
 	// below is parentsTrusted's reader for this look (Code.snapReader).
 	below belowReader
 	// SameTree maps a change to its GitHub head when that head has the
@@ -821,6 +825,13 @@ func MakePlan(s *Snapshot) *Plan {
 		}
 		paths = append(paths, prs)
 	}
+	if s.NoStacks {
+		paths = nil
+	}
+	changeOfPR := map[int]int{}
+	for n, pr := range prFor {
+		changeOfPR[pr.Number] = n
+	}
 	// GitHub refuses to change the base of a stacked PR, so a stack whose
 	// members get a new base must be dissolved and rebuilt.
 	retarget := map[int]bool{}
@@ -840,6 +851,19 @@ func MakePlan(s *Snapshot) *Plan {
 			for len(nums) > 0 && st.PullRequests[len(st.PullRequests)-len(nums)].MergedAt != nil {
 				nums = nums[1:]
 			}
+		}
+		if s.NoStacks {
+			// The bridge's own (every PR a Gerrit-born change's) is
+			// dissolved; one with someone's GitHub-born PR is theirs.
+			ours := len(nums) > 0 && !slices.ContainsFunc(nums, func(pr int) bool {
+				n, ok := changeOfPR[pr]
+				return !ok || s.githubBorn(n)
+			})
+			if ours {
+				early := slices.ContainsFunc(nums, func(n int) bool { return parked[n] })
+				p.Actions = append(p.Actions, Action{Kind: Unstack, Stack: st.Number, Early: early})
+			}
+			continue
 		}
 		i := slices.IndexFunc(paths, func(w []int) bool {
 			return len(w) >= len(nums) && slices.Equal(w[:len(nums)], nums)

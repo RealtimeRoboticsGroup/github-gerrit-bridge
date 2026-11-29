@@ -40,6 +40,8 @@ type world struct {
 	unlinked map[int]bool // as Code.markUnlinked would say
 	// githubOwned: GitHub owns main (design §3.1).
 	githubOwned bool
+	// noStacks: github.stacks false (docs/no-stacks.md).
+	noStacks bool
 }
 
 func newWorld(t *testing.T) *world {
@@ -74,6 +76,7 @@ func (w *world) snapshot() *Snapshot {
 		GitHubBranches: map[string]string{}, PRs: map[int]*github.PullRequest{}, State: map[int]*state.Change{},
 		Repo: "o/r", NoPush: map[int]bool{}, Withheld: w.withheld, Foreign: w.foreign, Hold: w.hold, Deferred: w.deferred, Unlinked: w.unlinked,
 		GitHubOwned: w.githubOwned,
+		NoStacks:    w.noStacks,
 	}
 	// Like Code.observe: closed changes drop out once the bridge has
 	// recorded them closed, unless their PR is still open.
@@ -1694,5 +1697,77 @@ func TestFrozenPRIsInNoStack(t *testing.T) {
 		if got := w.stacksAsChanges(); len(got) != len(want) || (len(want) > 0 && !reflect.DeepEqual(got, want)) {
 			t.Errorf("owned %v: stacks = %v, want %v", owned, got, want)
 		}
+	}
+}
+
+// docs/no-stacks.md: with stacks off, a chain is in no stack, each PR
+// still based on the branch of the change below it; the bridge's own
+// stacks are dissolved, and a stack with someone's GitHub-born PR in it
+// is left as it is.
+func TestNoStacks(t *testing.T) {
+	for _, owned := range []bool{false, true} {
+		w := newWorld(t)
+		w.githubOwned = owned
+		w.upload(1, "a1", "m0")
+		w.upload(2, "b1", "a1")
+		w.upload(3, "c1", "b1")
+		w.converge()
+		if got := w.stacksAsChanges(); !reflect.DeepEqual(got, [][]int{{1, 2, 3}}) {
+			t.Fatalf("owned %v: with stacks, stacks = %v", owned, got)
+		}
+		// Someone's own stack of GitHub-born PRs, which the bridge leaves.
+		w.prs[90] = &github.PullRequest{Number: 90, State: "open", Head: github.Ref{Ref: "x"}, Base: github.Ref{Ref: "main"}}
+		w.prs[91] = &github.PullRequest{Number: 91, State: "open", Head: github.Ref{Ref: "y"}, Base: github.Ref{Ref: "x"}}
+		w.branch["x"], w.branch["y"] = "x1", "y1"
+		w.parents["x1"], w.parents["y1"] = []string{"m0"}, []string{"x1"}
+		w.stacks[99] = &github.Stack{Number: 99, Open: true, PullRequests: []github.StackPR{{Number: 90}, {Number: 91}}}
+
+		w.noStacks = true
+		w.converge()
+		if got := changeStacks(w); len(got) != 0 {
+			t.Errorf("owned %v: stacks of changes = %v, want none", owned, got)
+		}
+		if w.stacks[99] == nil {
+			t.Errorf("owned %v: someone's own stack was dissolved", owned)
+		}
+		w.checkBase(t, 1, "main")
+		w.checkBase(t, 2, "gerrit/"+cid(1))
+		w.checkBase(t, 3, "gerrit/"+cid(2))
+		// And none made for a new layer.
+		w.upload(4, "d1", "c1")
+		w.converge()
+		if got := changeStacks(w); len(got) != 0 {
+			t.Errorf("owned %v: a new layer made a stack: %v", owned, got)
+		}
+		w.checkBase(t, 4, "gerrit/"+cid(3))
+	}
+}
+
+// changeStacks is w's stacks of Gerrit changes, leaving out those of
+// GitHub-born PRs no change has.
+func changeStacks(w *world) [][]int {
+	var out [][]int
+	for _, st := range w.stacksAsChanges() {
+		if slices.ContainsFunc(st, func(n int) bool { return n != 0 }) {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+// A stack with a GitHub-born PR in it is not the bridge's to dissolve,
+// even with a Gerrit-born change on top: only stacks of Gerrit-born
+// changes alone are (docs/no-stacks.md).
+func TestNoStacksLeavesAMixedStack(t *testing.T) {
+	w := bornWorld(t)
+	w.upload(2, "g2", "s1") // a Gerrit-born change on the GitHub-born one
+	w.converge()
+	if got := w.stacksAsChanges(); !reflect.DeepEqual(got, [][]int{{1, 2}}) {
+		t.Fatalf("with stacks, stacks = %v", got)
+	}
+	w.noStacks = true
+	w.converge()
+	if got := w.stacksAsChanges(); !reflect.DeepEqual(got, [][]int{{1, 2}}) {
+		t.Errorf("stacks = %v, want the mixed one left", got)
 	}
 }
