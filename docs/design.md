@@ -849,7 +849,14 @@ Gerrit                         GitHub
 
 The general form: for every PR, if its head's parent is the current head
 of the PR below it, the PR stays in the stack. Otherwise it gets a frozen
-`gerrit-base/…` branch at its real parent and starts a new stack.
+`gerrit-base/…` branch at its real parent and starts a new stack. Where
+GitHub owns the branch (§3.1), it and the PRs above it are in no stack:
+GitHub offers a stack's bottom for merging, and merged it lands on the
+frozen base, not the branch (team1868 #209). Nor is a PR frozen while
+GitHub restacks it: one still in a stack on the branch of the change
+below, whose change sits on an older patch set of that change, whose
+newer one is GitHub's restack imported, keeps its base and stack for
+GitHub to restack it next.
 
 Frozen bases are not named `gerrit/<Change-Id>/base`: git refs cannot be
 both a file and a directory, so that branch could never coexist with

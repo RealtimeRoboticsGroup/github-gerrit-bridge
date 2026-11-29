@@ -1667,3 +1667,32 @@ func TestGitHubRestackInProgressIsNotFrozen(t *testing.T) {
 		}
 	}
 }
+
+// Where GitHub owns the branch, a PR on a frozen base is in no stack, nor
+// are the PRs above it: GitHub offers a stack's bottom for merging, and
+// merged it lands on its base, the frozen one (team1868 #209) or a bridge
+// branch. Where Gerrit owns it, they make a stack of their own
+// (TestAbandonMiddle).
+func TestFrozenPRIsInNoStack(t *testing.T) {
+	for _, owned := range []bool{false, true} {
+		w := newWorld(t)
+		w.githubOwned = owned
+		w.upload(1, "a1", "m0")
+		w.upload(2, "b1", "a1")
+		w.upload(3, "c1", "b1")
+		w.upload(4, "d1", "c1")
+		w.converge()
+		w.upload(1, "a2", "m0") // 2 is now on an outdated patch set
+		w.converge()
+		if d := w.pr(2); !strings.HasPrefix(d.Base.Ref, frozenPrefix) {
+			t.Fatalf("owned %v: #2 based on %s, want a frozen base", owned, d.Base.Ref)
+		}
+		want := [][]int{{2, 3, 4}}
+		if owned {
+			want = nil
+		}
+		if got := w.stacksAsChanges(); len(got) != len(want) || (len(want) > 0 && !reflect.DeepEqual(got, want)) {
+			t.Errorf("owned %v: stacks = %v, want %v", owned, got, want)
+		}
+	}
+}

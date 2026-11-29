@@ -801,6 +801,15 @@ func MakePlan(s *Snapshot) *Plan {
 		if len(path) > 0 && isForkHead(s.head(path[len(path)-1], mirrored[path[len(path)-1]].ChangeID)) {
 			path = path[:len(path)-1]
 		}
+		// Where GitHub owns the branch, nor a path on a frozen base (only
+		// its bottom can be): a stack's bottom is the PR GitHub offers to
+		// merge, and merged it lands on its base, not the branch: the
+		// frozen base (team1868 #209, in a stack the bridge made at
+		// 00:22:16), or without it, the branch of the frozen change.
+		// Where Gerrit owns it, nothing merges on GitHub (design §5.4).
+		if s.GitHubOwned && len(path) > 0 && p.Desired[path[0]] != nil && p.Desired[path[0]].Frozen != "" {
+			continue
+		}
 		if len(path) < 2 {
 			continue
 		}
