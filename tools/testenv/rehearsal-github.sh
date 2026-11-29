@@ -444,8 +444,11 @@ if [[ "${STACKS}" != true ]]; then
   # The climb rebased each layer above the bottom once, alone (no
   # rebase of the whole chain after every merge): patch set 1, the
   # climb's rebase, then GitHub's squash (A, never rebased, ends at 2).
-  ps_of() { gerrit "changes/$(change "$1")?o=ALL_REVISIONS" | jq -r '[.revisions[]._number] | max'; }
-  check "B and C were each rebased once" test "$(ps_of "Climb A ${RUN}")$(ps_of "Climb B ${RUN}")$(ps_of "Climb C ${RUN}")" == 233
+  # By each PR's Change-Id (its gerrit/<Change-Id> branch): a search of
+  # the message for "Climb A <run>" matches all three (Gerrit drops the
+  # lone letter).
+  ps_of() { local h; h=$(pr "$1" .head.ref); gerrit "changes/?q=change:${h#gerrit/}&o=ALL_REVISIONS" | jq -r '[.[0].revisions[]._number] | max'; }
+  check "B and C were each rebased once" test "$(ps_of "${N7A}")$(ps_of "${N7B}")$(ps_of "${N7C}")" == 233
 fi
 wait_for "Gerrit's main follows" followed main
 for l in A B C; do
