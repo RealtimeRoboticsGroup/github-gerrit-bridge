@@ -909,3 +909,58 @@ func TestGerritOwnedReviewersAreNotCarriedOver(t *testing.T) {
 		t.Errorf("asks %v, Gerrit reviews %d, reviewers %+v", e.h.asks, e.g.reviews, e.g.reviewers)
 	}
 }
+
+// docs/no-stacks.md, where Gerrit owns the branch (AOS), with stacks
+// off: a chain submitted in Gerrit and replicated leaves the layer above
+// it on the branch, with no stack action anywhere, and nothing rebased
+// (Gerrit owns the chain). The owner's decision, 2026-11-28: both owners
+// at once.
+func TestGerritOwnedNoStacksSubmittedChain(t *testing.T) {
+	w := newWorld(t)
+	w.noStacks = true
+	w.upload(1, "a1", "m0")
+	w.upload(2, "b1", "a1")
+	w.upload(3, "c1", "b1")
+	w.converge()
+	for _, n := range []int{1, 2} {
+		w.gerrit[n].Status = "MERGED"
+	}
+	w.onMain["a1"], w.onMain["b1"] = true, true
+	w.converge()
+	w.replicate()
+	w.converge()
+	w.checkBase(t, 3, "main")
+	for _, l := range w.log {
+		if strings.Contains(l, "stack") {
+			t.Errorf("a stack action: %s", l)
+		}
+	}
+	if w.gerrit[3].Revision != "c1" {
+		t.Errorf("change 3 rebased to %s", w.gerrit[3].Revision)
+	}
+}
+
+// Where Gerrit owns the branch, with stacks off, a change left on an
+// outdated parent (its parent amended, or abandoned) is frozen there, as
+// Gerrit shows it, in no stack, and the layers above it keep their bases.
+func TestGerritOwnedNoStacksOutdatedParentIsFrozen(t *testing.T) {
+	for _, abandon := range []bool{false, true} {
+		w := newWorld(t)
+		w.noStacks = true
+		w.upload(1, "a1", "m0")
+		w.upload(2, "b1", "a1")
+		w.upload(3, "c1", "b1")
+		w.converge()
+		if abandon {
+			w.gerrit[1].Status = "ABANDONED"
+		} else {
+			w.upload(1, "a2", "m0")
+		}
+		w.converge()
+		w.checkBase(t, 2, "gerrit-base/"+cid(2))
+		w.checkBase(t, 3, "gerrit/"+cid(2))
+		if got := changeStacks(w); len(got) != 0 {
+			t.Errorf("abandon %v: stacks %v", abandon, got)
+		}
+	}
+}
