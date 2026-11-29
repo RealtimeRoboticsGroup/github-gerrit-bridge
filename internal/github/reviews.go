@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -520,7 +521,17 @@ type Dismissal struct {
 	// whoever dismissed it's.
 	Message string
 	At      time.Time
+	// Retarget: GitHub's own, on its automatic change of the PR's base
+	// (the branch below merged and was deleted), which GitHub records as
+	// whoever merged it (team1868 #210: as the /submit that merged #251,
+	// as its commenter). BaseChanged, by the actor of an
+	// automatic_base_change_succeeded event within retargetWindow.
+	Retarget bool
 }
+
+// retargetWindow is how far apart GitHub's automatic base change and the
+// dismissal it makes may be (the same second, seen on team1868 #210).
+const retargetWindow = 2 * time.Second
 
 // BaseChanged is the message of GitHub's own dismissal of a PR's
 // approvals when its base branch is changed (where stale approvals are
@@ -554,6 +565,10 @@ func (c *Client) Dismissals(ctx context.Context, n int) (map[int64]Dismissal, er
 		if e.Actor != nil {
 			d.By, d.Bot = e.Actor.Login, e.Actor.Type == "Bot"
 		}
+		d.Retarget = d.Message == BaseChanged && d.By != "" && slices.ContainsFunc(evs, func(b event) bool {
+			gap := b.CreatedAt.Sub(e.CreatedAt).Abs()
+			return b.Event == "automatic_base_change_succeeded" && b.Actor != nil && b.Actor.Login == d.By && gap <= retargetWindow
+		})
 		out[e.DismissedReview.ReviewID] = d
 	}
 	return out, nil

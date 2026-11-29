@@ -2461,9 +2461,11 @@ func (c *Comments) dismissOwn(ctx context.Context, n, pr int, rv github.Review, 
 // stale (dismiss stale approvals): on a push (naming its commit), or on
 // the bridge's moving the PR's base (onto the branch, once the PR below
 // merged: team1868 #204), which GitHub does as the bridge, with its
-// message. Never one the bridge made itself, nor a person's.
+// message, or on GitHub's own automatic move of it (Retarget: as whoever
+// merged the PR below, team1868 #210). Never one the bridge made itself,
+// nor a person's.
 func (c *Comments) stale(d github.Dismissal) bool {
-	return d.Commit != "" || (c.mine(d.By) && d.Message == github.BaseChanged)
+	return d.Commit != "" || ((c.mine(d.By) || d.Retarget) && d.Message == github.BaseChanged)
 }
 
 // reapprove approves again, as its reviewer, GitHub approval rv that
@@ -2697,11 +2699,13 @@ func (c *Comments) dropDismissed(ctx context.Context, n, pr int, rv github.Revie
 		*dismissals = ds
 	}
 	d, ok := (*dismissals)[rv.ID]
-	if !ok || d.State != "approved" || d.Bot || d.Commit != "" || (d.By != "" && c.mine(d.By)) {
+	if !ok || d.State != "approved" || d.Bot || d.Commit != "" || d.Retarget || (d.By != "" && c.mine(d.By)) {
 		// Not a person's call (§6.4: GitHub's own stale-approval
 		// dismissals, on a push, leave the vote to Gerrit's copyCondition;
-		// the bridge's dismiss only votes already gone). Nobody named is
-		// a deleted account: still a person's.
+		// the bridge's dismiss only votes already gone; nor GitHub's on
+		// its automatic change of the PR's base, as whoever merged the PR
+		// below, team1868 #210). Nobody named is a deleted account:
+		// still a person's.
 		return nil
 	}
 	if s.votedSince(reviewer, d.At, positiveCodeReview) {

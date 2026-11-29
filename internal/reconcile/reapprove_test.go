@@ -110,6 +110,21 @@ func TestGitHubOwnedKeptVoteIsApprovedAgainAfterABaseChange(t *testing.T) {
 	}
 }
 
+// GitHub moves a PR's base itself when the branch below is deleted on its
+// merge, dismissing approvals as whoever merged it (team1868 #210: the
+// /submit that merged #251, as its commenter). alice's vote kept, she is
+// approved again.
+func TestGitHubOwnedKeptVoteIsApprovedAgainAfterGitHubsRetarget(t *testing.T) {
+	e, first := reapproveEnv(t, "merger", "", 2)
+	d := e.h.dismissals[first]
+	d.Message, d.Retarget = github.BaseChanged, true
+	e.h.dismissals[first] = d
+	e.sync(t)
+	if got := approvals(e, "sha3"); got != 1 {
+		t.Fatalf("approvals of sha3 = %d; reviews %+v", got, e.h.reviews)
+	}
+}
+
 // Only GitHub's own base-change dismissal, as the bridge: not one the
 // bridge made itself (its own message), nor GitHub's message given by a
 // person dismissing it.

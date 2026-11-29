@@ -3067,3 +3067,27 @@ func TestNewThreadResolvedOnGitHubStaysResolved(t *testing.T) {
 		t.Errorf("Gerrit's last comment %+v", gc)
 	}
 }
+
+// GitHub's dismissal on its automatic move of a PR's base, as whoever
+// merged the PR below (team1868 #210), is not theirs to have withdrawn
+// the vote the approval cast; the same message without that move is.
+func TestRetargetDismissalLeavesTheVote(t *testing.T) {
+	for _, retarget := range []bool{true, false} {
+		e := newCommentsEnv(t)
+		e.runAs()
+		e.h.reviews = append(e.h.reviews, github.Review{ID: 70, State: "APPROVED", CommitID: "sha2", User: github.User{Login: "bob"},
+			HTMLURL: "https://github.com/o/r/pull/1#pullrequestreview-70"})
+		e.sync(t)
+		if e.g.labels["Code-Review"]["bobg"] != 2 {
+			t.Fatalf("votes = %v", e.g.labels)
+		}
+		e.h.dismiss(70, "merger", e.g.now())
+		d := e.h.dismissals[70]
+		d.Message, d.Retarget = github.BaseChanged, retarget
+		e.h.dismissals[70] = d
+		e.sync(t)
+		if v, want := e.g.labels["Code-Review"]["bobg"], map[bool]int{true: 2, false: 0}[retarget]; v != want {
+			t.Errorf("retarget %v: bobg's Code-Review = %d, want %d", retarget, v, want)
+		}
+	}
+}
