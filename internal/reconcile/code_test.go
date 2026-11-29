@@ -5171,3 +5171,41 @@ func pushLeavesTheBase(t *testing.T, refusedBefore bool) {
 		t.Errorf("skip %v, want the changes left out", skip.changes)
 	}
 }
+
+// GitHub's PR can lag its branch for hours (rehearsal #602, 2026-11-28):
+// it shows the head before, while the branch has the head imported as
+// patch set 2. After a restart, which forgets the hint (HeadHints), the
+// plan took the PR's old head for the branch's and appended patch set 2
+// to it, leased on it: GitHub refused that push every time, and with it
+// the branch's every other. A branch in the repository is read from git.
+func TestLaggingPRsBranchIsReadFromGit(t *testing.T) {
+	s := newSites(t)
+	ctx := context.Background()
+	c, store := s.code(ctx)
+	m0 := s.commit("", "a.txt", "a\n", "base")
+	s.push("gerrit.git", m0, "refs/heads/main")
+	s.push("github.git", m0, "refs/heads/main")
+	h1 := s.commit(m0, "b.txt", "b\n", "Mine")
+	h2 := s.commit(h1, "b.txt", "b2\n", "Mine, again")
+	s.push("github.git", h2, "refs/heads/feature")
+	ps1 := s.commit(m0, "b.txt", "b\n", "Mine\n\nChange-Id: "+cid(1)+"\n")
+	ps2 := s.commit(m0, "b.txt", "b2\n", "Mine\n\nChange-Id: "+cid(1)+"\n")
+	ci := s.change(1, cid(1), ps2, "Mine\n\nChange-Id: "+cid(1)+"\n", "NEW")
+	ci.Revisions[ps2] = gerritRev(ci.Revisions[ps2], 2)
+	s.push("gerrit.git", ps2, ci.Revisions[ps2].Ref)
+	s.save(ctx, store, 1, &state.Change{State: state.ChangeState{Change: 1, PR: 10, Branch: "main", Origin: "github", HeadBranch: "feature", Lifecycle: "NEW"},
+		Revisions: []state.Revision{{PatchSet: 1, GerritSHA: ps1, GitHubSHA: h1}, {PatchSet: 2, GerritSHA: ps2, GitHubSHA: h2}}})
+	s.pr(10, "feature", h1, "main", "brt") // GitHub's PR still shows h1
+	snap, err := c.observe(ctx, "main", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snap.GitHubBranches["feature"]; got != h2 {
+		t.Fatalf("feature = %s, want the branch's %s, not the PR's %s", short(got), short(h2), short(h1))
+	}
+	for _, a := range MakePlan(snap).Actions {
+		if a.Kind == PushBranches {
+			t.Errorf("planned a push over the branch: %v", a)
+		}
+	}
+}

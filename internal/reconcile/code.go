@@ -1551,6 +1551,34 @@ func (c *Code) observe(ctx context.Context, branch string, refused map[int]strin
 			s.NoPush[n] = !full.MaintainerCanModify
 		}
 	}
+	// A branch in the repository itself is read from git, which has its
+	// head: GitHub's PR can lag its branch for hours (team1868 #210,
+	// rehearsal #602), and the plan then appended to the PR's old head,
+	// leased on it, a push GitHub refuses every time, after a restart lost
+	// the hint (HeadHints). A fork's is the PR's.
+	var own []string
+	for n := range s.Changes {
+		st := s.State[n]
+		if !s.githubBorn(n) || st.State.PR == 0 || s.PRs[st.State.PR] == nil || s.PRs[st.State.PR].State != "open" {
+			continue
+		}
+		if _, _, fork := github.SplitHeadKey(st.State.HeadBranch); !fork && st.State.HeadBranch != "" {
+			own = append(own, "refs/heads/"+st.State.HeadBranch)
+		}
+	}
+	if len(own) > 0 {
+		slices.Sort(own)
+		out, err := c.Mirror.GitEnv(ctx, env, nil, append([]string{"ls-remote", c.GitHubURL}, own...)...)
+		if err != nil {
+			return nil, err
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			sha, ref, ok := strings.Cut(line, "\t")
+			if name, isOwn := strings.CutPrefix(ref, "refs/heads/"); ok && isOwn && slices.Contains(own, ref) {
+				s.GitHubBranches[name] = sha
+			}
+		}
+	}
 
 	if err := c.observeHistory(ctx, s, env); err != nil {
 		return nil, err
