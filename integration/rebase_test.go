@@ -21,7 +21,9 @@ import (
 // branch; each new patch set is its uploader's, really the bridge's,
 // changing no code (NO_CHANGE when the squash has the merged patch set's
 // tree, else TRIVIAL_REBASE), and the +2s are kept. A chain up to date
-// is a 409; one change rebased alone leaves the one above it be.
+// is a 409; one change rebased alone leaves the one above it be, and
+// rebase:chain on that one then puts it on the rebased one's current
+// patch set.
 func TestRebaseChainOnBehalfOfUploader(t *testing.T) {
 	ctx := context.Background()
 	const proj = "rebase-chain"
@@ -172,5 +174,15 @@ func TestRebaseChainOnBehalfOfUploader(t *testing.T) {
 	_, rc2 := get("c")
 	if rb.Commit.Parents[0].Commit != newer || rc2.Number != rc.Number {
 		t.Errorf("rebase of b alone: b on %s (want main's %s), c at patch set %d (want %d, left)", rb.Commit.Parents[0].Commit, newer, rc2.Number, rc.Number)
+	}
+	// c, on b's older patch set: rebase:chain on c puts it on b's current.
+	if err := rebaseChain(); err != nil {
+		t.Fatalf("rebase:chain of c on b's older patch set: %v", err)
+	}
+	cb, rb = get("b")
+	_, rc3 := get("c")
+	if rc3.Number != rc.Number+1 || rc3.Commit.Parents[0].Commit != cb.CurrentRevision || rb.Number != 3 {
+		t.Errorf("rebase:chain of c: c patch set %d on %s, want %d on b's current %s (b at %d, want 3, left)",
+			rc3.Number, rc3.Commit.Parents[0].Commit, rc.Number+1, cb.CurrentRevision, rb.Number)
 	}
 }

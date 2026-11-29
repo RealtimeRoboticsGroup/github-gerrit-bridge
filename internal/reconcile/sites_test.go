@@ -47,6 +47,11 @@ type sites struct {
 	may      map[int][]string
 	accounts map[string]gerrit.AccountInfo
 	together map[int][]int // change -> submitted together
+	// rebases are the rebases asked for, as "<action> <change> as <user>";
+	// refuseRebase makes them 403s, and conflicts those changes' 409s.
+	rebases      []string
+	refuseRebase bool
+	conflicts    map[int]bool
 	// GitHub
 	// protected are the branches GitHub protects ("classic"), and
 	// ruled those a ruleset's rules apply to.
@@ -483,6 +488,8 @@ func (s *sites) changeAction(w http.ResponseWriter, r *http.Request) {
 		ci.Status, ci.CurrentRevision = "MERGED", in.ExpectMergedAs
 		ci.Revisions[in.ExpectMergedAs] = gerrit.RevisionInfo{Number: len(ci.Revisions) + 1}
 		s.json(w, ci, true)
+	case action == "rebase" || action == "rebase:chain":
+		s.gerritRebase(w, n, action, user)
 	case !strings.Contains(" "+strings.Join(s.may[n], " ")+" ", " "+user+" "):
 		http.Error(w, action+" not permitted", http.StatusForbidden)
 	case action == "abandon" || action == "restore":
@@ -501,6 +508,101 @@ func (s *sites) changeAction(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "not faked: "+action, http.StatusNotImplemented)
 	}
+}
+
+// gerritRebase is Gerrit's rebase of change n (action "rebase") or of it and
+// the open changes below it ("rebase:chain"), on the uploader's behalf:
+// the bottom onto its parent change's current patch set (the parent any
+// of that open change's patch sets, as on 3.14: integration's
+// TestRebaseChainOnBehalfOfUploader), or the branch if it is no open
+// change's; each above onto the current one below. Each new
+// patch set is a TRIVIAL_REBASE, uploaded by the old one's uploader,
+// really by user. Nothing to do is a 409, as Gerrit's.
+func (s *sites) gerritRebase(w http.ResponseWriter, n int, action, user string) {
+	s.calls = append(s.calls, fmt.Sprintf("%s %d as %s", action, n, user))
+	s.rebases = append(s.rebases, fmt.Sprintf("%s %d as %s", action, n, user))
+	if s.refuseRebase {
+		http.Error(w, "rebase on behalf of uploader not permitted", http.StatusForbidden)
+		return
+	}
+	openAt := func(rev string) int {
+		for m, ci := range s.changes {
+			if _, ok := ci.Revisions[rev]; ok && ci.Status == "NEW" {
+				return m
+			}
+		}
+		return 0
+	}
+	parentOf := func(m int) string {
+		ci := s.changes[m]
+		if ps := ci.Revisions[ci.CurrentRevision].Commit.Parents; len(ps) > 0 {
+			return ps[0].Commit
+		}
+		return strings.Fields(s.gitOut("gerrit.git", "rev-parse", ci.CurrentRevision+"^"))[0]
+	}
+	chain := []int{n}
+	for action == "rebase:chain" {
+		m := openAt(parentOf(chain[0]))
+		if m == 0 || slices.Contains(chain, m) {
+			break
+		}
+		chain = append([]int{m}, chain...)
+	}
+	git := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = filepath.Join(s.dir, "gerrit.git")
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=Austin", "GIT_AUTHOR_EMAIL=austin@example.com", "GIT_AUTHOR_DATE=1700000000 +0000",
+			"GIT_COMMITTER_NAME=Austin", "GIT_COMMITTER_EMAIL=austin@example.com", "GIT_COMMITTER_DATE=1700000000 +0000")
+		out, err := cmd.Output()
+		if err != nil {
+			s.t.Errorf("git %v: %v", args, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	moved := false
+	onto := ""
+	for i, m := range chain {
+		ci := s.changes[m]
+		rev, parent := ci.CurrentRevision, parentOf(m)
+		target := onto
+		if i == 0 {
+			if below := openAt(parent); below != 0 {
+				target = s.changes[below].CurrentRevision
+			} else {
+				target = git("rev-parse", "refs/heads/main")
+			}
+		}
+		if target == parent {
+			onto = rev
+			continue
+		}
+		if s.conflicts[m] {
+			http.Error(w, "The change could not be rebased due to a conflict during merge.", http.StatusConflict)
+			return
+		}
+		tree := strings.Fields(git("merge-tree", "--write-tree", "--merge-base="+parent, target, rev))[0]
+		msg := git("log", "-1", "--format=%B", rev)
+		newRev := git("commit-tree", tree, "-p", target, "-m", msg)
+		old := ci.Revisions[rev]
+		ps := len(ci.Revisions) + 1
+		real := s.accounts[user]
+		commit := commitInfo(s.gitOut("gerrit.git", "log", "-1", "--format="+commitInfoFormat, newRev))
+		ci.Revisions[newRev] = gerrit.RevisionInfo{Number: ps, Ref: fmt.Sprintf("refs/changes/%02d/%d/%d", m%100, m, ps),
+			Kind: "TRIVIAL_REBASE", Uploader: old.Uploader, RealUploader: &real, Commit: commit}
+		git("update-ref", ci.Revisions[newRev].Ref, newRev)
+		ci.CurrentRevision = newRev
+		onto, moved = newRev, true
+	}
+	if !moved {
+		msg := "Change is already up to date."
+		if action == "rebase:chain" {
+			msg = "The whole chain is already up to date."
+		}
+		http.Error(w, msg, http.StatusConflict)
+		return
+	}
+	s.json(w, s.changes[n], true)
 }
 
 // setMessage edits change n's commit message (a new patch set, same tree)

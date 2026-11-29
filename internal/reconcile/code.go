@@ -76,6 +76,9 @@ type Code struct {
 	// NoStacks puts Gerrit-born chains in no GitHub stack
 	// (docs/no-stacks.md; github.stacks false).
 	NoStacks bool
+	// Holds are the changes a /submit climb rebased alone (shared with
+	// Commands): restack leaves the chain above them for the climb.
+	Holds *Holds
 	// Publishable, where GitHub owns the branches, reports whether a
 	// Gerrit account's linked GitHub account may push to the repository
 	// (known is false if that cannot be told). Only their patch sets
@@ -348,6 +351,15 @@ func (c *Code) export(ctx context.Context, branch string) error {
 			}
 			if changed || edited {
 				continue // observe what changed in Gerrit
+			}
+		}
+		if !c.DryRun {
+			rebased, err := c.restack(ctx, snap)
+			if err != nil {
+				return fmt.Errorf("rebasing on merged changes on %s: %w", branch, err)
+			}
+			if rebased {
+				continue // observe the new patch sets
 			}
 		}
 		plan := MakePlan(snap)
@@ -1308,6 +1320,7 @@ func (c *Code) observe(ctx context.Context, branch string, refused map[int]strin
 		Repo:        c.GitHub.Owner + "/" + c.GitHub.Repo,
 		GitHubOwned: c.GitHubOwned,
 		NoStacks:    c.NoStacks,
+		Held:        c.Holds.all(),
 	}
 	infos, err := c.Gerrit.QueryChanges(ctx,
 		"project:"+gerrit.QueryString(c.Project)+" branch:"+gerrit.QueryString(branch)+" status:open",

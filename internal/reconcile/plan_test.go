@@ -42,6 +42,8 @@ type world struct {
 	githubOwned bool
 	// noStacks: github.stacks false (docs/no-stacks.md).
 	noStacks bool
+	// held: the changes a /submit climb rebased alone (Holds).
+	held map[int]bool
 }
 
 func newWorld(t *testing.T) *world {
@@ -77,6 +79,7 @@ func (w *world) snapshot() *Snapshot {
 		Repo: "o/r", NoPush: map[int]bool{}, Withheld: w.withheld, Foreign: w.foreign, Hold: w.hold, Deferred: w.deferred, Unlinked: w.unlinked,
 		GitHubOwned: w.githubOwned,
 		NoStacks:    w.noStacks,
+		Held:        w.held,
 	}
 	// Like Code.observe: closed changes drop out once the bridge has
 	// recorded them closed, unless their PR is still open.
@@ -1769,5 +1772,60 @@ func TestNoStacksLeavesAMixedStack(t *testing.T) {
 	w.converge()
 	if got := w.stacksAsChanges(); !reflect.DeepEqual(got, [][]int{{1, 2}}) {
 		t.Errorf("stacks = %v, want the mixed one left", got)
+	}
+}
+
+// With stacks off, a /submit climb rebases the next layer alone; the one
+// above stands on its older patch set meanwhile and keeps its base, not
+// frozen: the climb rebases it once it is through, and the held layer's
+// new patch set descends from the head it is based on.
+func TestNoStacksHeldLayerIsNotFrozen(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		w := newWorld(t)
+		w.githubOwned, w.noStacks = true, true
+		w.upload(1, "a1", "m0")
+		w.upload(2, "b1", "a1")
+		w.upload(3, "c1", "b1")
+		w.converge()
+		w.parents["m1"] = []string{"m0"}
+		w.branch["main"], w.onMain["m1"], w.onGitHubMain["m1"] = "m1", true, true
+		w.gerrit[1].Status = "MERGED"
+		w.upload(2, "b2", "m1") // the climb's rebase of 2 alone
+		if held {
+			w.held = map[int]bool{2: true}
+		}
+		w.converge()
+		frozen := strings.HasPrefix(w.pr(3).Base.Ref, frozenPrefix)
+		if frozen == held {
+			t.Errorf("held %v: #3 based on %s", held, w.pr(3).Base.Ref)
+		}
+		if held {
+			w.checkBase(t, 3, "gerrit/"+cid(2))
+		}
+	}
+}
+
+// With stacks off, nothing waits for GitHub's restack, which no longer
+// happens: a change on a merged change's patch set that the bridge could
+// not rebase (a conflict) is frozen on it, as Gerrit shows it, not put on
+// the branch with the merged change's commits below it.
+func TestNoStacksNoWaitForGitHubsRestack(t *testing.T) {
+	for _, noStacks := range []bool{false, true} {
+		w := newWorld(t)
+		w.githubOwned, w.noStacks = true, noStacks
+		w.upload(1, "a1", "m0")
+		w.upload(2, "b1", "a1")
+		w.converge()
+		// 1 merges on GitHub, squashed; GitHub moves #2 onto main.
+		w.parents["m1"] = []string{"m0"}
+		w.branch["main"], w.onMain["m1"], w.onGitHubMain["m1"] = "m1", true, true
+		w.gerrit[1].Status = "MERGED"
+		w.state[1].State.Lifecycle = "MERGED"
+		w.prs[w.pr(2).Number].Base.Ref = "main"
+		w.converge()
+		frozen := strings.HasPrefix(w.pr(2).Base.Ref, frozenPrefix)
+		if frozen != noStacks {
+			t.Errorf("stacks off %v: #2 based on %s", noStacks, w.pr(2).Base.Ref)
+		}
 	}
 }

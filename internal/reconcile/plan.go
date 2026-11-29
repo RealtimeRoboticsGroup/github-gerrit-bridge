@@ -69,6 +69,9 @@ type Snapshot struct {
 	// github.stacks false). The bridge's own stacks are dissolved; those
 	// with a GitHub-born PR in them are left as they are.
 	NoStacks bool
+	// Held are the changes a /submit climb rebased alone (Holds): rule 2
+	// leaves the PRs on their older patch sets where they are.
+	Held map[int]bool
 	// below is parentsTrusted's reader for this look (Code.snapReader).
 	below belowReader
 	// SameTree maps a change to its GitHub head when that head has the
@@ -547,7 +550,12 @@ func MakePlan(s *Snapshot) *Plan {
 			d.Base = s.head(parentOf[n], mirrored[parentOf[n]].ChangeID)
 		case s.OnBranch[c.Parent]:
 			d.Base = s.Branch
-		case s.GitHubOwned && s.movedByGitHub(prFor[n], c.Parent):
+		case s.NoStacks && prFor[n] != nil && s.heldBelow(c.Parent):
+			// On an older patch set of a change a /submit climb rebased
+			// alone: the climb rebases this one once it is through
+			// (docs/no-stacks.md), and its diff stays its own meanwhile.
+			d.Base = prFor[n].Base.Ref
+		case s.GitHubOwned && !s.NoStacks && s.movedByGitHub(prFor[n], c.Parent):
 			// On a patch set of a change merged on GitHub (squashed, say),
 			// and its PR on that change's branch or moved by GitHub onto
 			// the branch: GitHub does that, and in a stack rebases it onto
@@ -555,7 +563,7 @@ func MakePlan(s *Snapshot) *Plan {
 			// it, its base changes dismissing approvals and its old commit
 			// conflicting with the squash.
 			d.Base = s.Branch
-		case s.GitHubOwned && s.restackingOnto(prFor[n], c.Parent, mirrored):
+		case s.GitHubOwned && !s.NoStacks && s.restackingOnto(prFor[n], c.Parent, mirrored):
 			// On an older patch set of the change below, whose newer one
 			// is GitHub's restack of its PR, imported, while this PR is
 			// still in the stack on that change's branch: GitHub restacks

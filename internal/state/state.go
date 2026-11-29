@@ -178,6 +178,15 @@ type ChangeState struct {
 	// MergedNoticePosted: where Gerrit owns the branches, the PR was
 	// merged on GitHub, and a notice says its change is left open.
 	MergedNoticePosted bool `json:"merged_notice_posted,omitempty"`
+	// RestackNotice is the patch set whose "rebase it in Gerrit" notice
+	// was posted, after the change below it merged and Gerrit would not
+	// rebase it (docs/no-stacks.md).
+	RestackNotice int `json:"restack_notice,omitempty"`
+	// RestackedFrom is the patch set (its commit) the bridge rebased this
+	// change away from alone, for a /submit climbing its chain: what stood
+	// on it is the bridge's to rebase once the climb lets go
+	// (docs/no-stacks.md).
+	RestackedFrom string `json:"restacked_from,omitempty"`
 	// WithheldNotice is the patch set whose "not mirrored: changes
 	// .github/" notice was posted in Gerrit.
 	WithheldNotice int `json:"withheld_notice,omitempty"`
