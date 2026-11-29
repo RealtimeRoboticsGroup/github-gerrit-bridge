@@ -567,6 +567,41 @@ bot_asked() { me api "repos/${R}/issues/$1/timeline" --paginate --jq '.[] | sele
 check "the bridge asked nobody to review PR #${N12} after the fix" eval "! bot_asked ${N12}"
 check "the bridge asked nobody to review PR #${N1}, worked on GitHub alone" eval "! bot_asked ${N1}"
 
+# --- 13. A +2 Gerrit carried over a rebase is the reviewer's approval ---
+step "13. A Gerrit +2 carried over a rebase becomes the reviewer's GitHub approval"
+S13="Carried ${RUN}"
+gh_pr "${BRT_CLONE}" brt "gh-${RUN}-13" main "carried-${RUN}.txt" "${S13}"
+N13=$(pr_for "${S13}")
+imported13() { C13=$(change "${S13}"); [[ -n "${C13}" ]]; }
+wait_for "AustinSchuhBRT's PR #${N13} becomes a change" imported13
+C13=$(change "${S13}")
+wait_for "the PR's description ends with change ${C13}'s Change-Id" trailer "${N13}" "${C13}"
+# AustinSchuh's +2 on patch set 1 is never on the PR's head: given with
+# the bridge stopped, and the PR rebased onto a main moved on before the
+# bridge looks again (team1868 #251: a +2 from patch set 1, carried over
+# two rebases, the PR made at patch set 3). The bridge is started again
+# however the script ends.
+trap 'systemctl --user start bridge-test-gh-bridge; cleanup_run "${R}" "${P}" "gh-${RUN}-"' EXIT
+systemctl --user stop bridge-test-gh-bridge
+gerrit_as AustinSchuh POST "changes/${C13}/revisions/current/review" '{"labels":{"Code-Review":2}}' >/dev/null
+me api -X PUT "repos/${R}/contents/carried-main-${RUN}.txt" -f message="Main moves on ${RUN}" \
+  -f content="$(printf '%s\n' "${RUN}" | base64)" -f branch=main --silent
+(cd "${BRT_CLONE}" && git fetch -q github && git rebase -q github/main && git push -q -f github "HEAD:refs/heads/gh-${RUN}-13")
+H13=$(cd "${BRT_CLONE}" && git rev-parse HEAD)
+systemctl --user start bridge-test-gh-bridge
+ps2_13() { gerrit "changes/${C13}?o=CURRENT_REVISION" | jq -e '.revisions[.current_revision]._number >= 2'; }
+wait_for "the rebase is imported as patch set 2" ps2_13
+kept13() { gerrit "changes/${C13}?o=DETAILED_LABELS&o=DETAILED_ACCOUNTS" | jq -e '[.labels["Code-Review"].all[]? | select(.username == "AustinSchuh") | .value] | .[0] == 2'; }
+check "Gerrit carried AustinSchuh's +2 over the trivial rebase" kept13
+carried13() {
+  me api "repos/${R}/pulls/${N13}/reviews" \
+    --jq ".[] | select(.state == \"APPROVED\" and .user.login == \"AustinSchuh\" and .commit_id == \"${H13}\") | .body" | grep -q "carried over"
+}
+wait_for "and it is AustinSchuh's GitHub approval of the PR's head, as him" carried13
+approvals13() { me api "repos/${R}/pulls/${N13}/reviews" --jq '[.[] | select(.state == "APPROVED")] | length'; }
+sleep 30
+check "once" test "$(approvals13)" == 1
+
 echo
 echo "Rehearsal (GitHub owns ${R}) ${RUN}: ${PASSED} passed, ${FAILED} failed"
 ((FAILED == 0))
