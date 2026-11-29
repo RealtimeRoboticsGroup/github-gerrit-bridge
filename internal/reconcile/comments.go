@@ -544,6 +544,9 @@ func (c *Comments) syncInto(ctx context.Context, n int, read **prRead) (err erro
 		if err := c.dismissStale(ctx, n, pr, snap, m); err != nil {
 			return err
 		}
+		if err := c.carryApprovals(ctx, n, pr, snap, m); err != nil {
+			return err
+		}
 		snap.mirrored = m.reviewsFromGerrit(snap)
 		reviewers = c.syncReviewers(ctx, n, pr, snap, reviewers)
 		latest = nil // done
@@ -2559,6 +2562,86 @@ func (c *Comments) reapprove(ctx context.Context, n, pr int, rv github.Review, m
 	}
 	m.add(state.Comment{GerritID: key, GitHubID: out.ID, Kind: kindReviewBody, Origin: mc.Origin, As: p.as.ID})
 	c.Logger.Info("approved again on GitHub for a vote Gerrit kept across a push", "change", n, "pr", pr, "review", out.ID, "dismissed", rv.ID, "as", p.as.Login)
+	return nil
+}
+
+// carryApprovals approves on GitHub, as its reviewer, a Gerrit +2 that
+// Gerrit carried to the current patch set from the one it was cast on
+// (its copyCondition: a trivial rebase), where GitHub owns the branches
+// and its approvals are the gate. postVote posts a vote only on the
+// commit it was cast on, while that is the PR's head, and reapprove only
+// gives back an approval GitHub dismissed: a vote cast before the PR was
+// made, or on a patch set never the PR's head, was never an approval, and
+// held each PR of a stack climb back (team1868 #251: shivanip's +2 on
+// patch set 1, carried over two rebases, the PR made at patch set 3).
+//
+// Only on the current patch set's commit, while it is the PR's head; only
+// a vote that is the reviewer's own (not on their behalf), still theirs,
+// not on their own change, with their own link; never over any review of
+// theirs on the PR (theirs to give, or reapprove's), nor a pending request
+// to them; once for each vote and commit.
+func (c *Comments) carryApprovals(ctx context.Context, n, pr int, s *commentSnapshot, m *commentMap) error {
+	if !c.GitHubOwned || c.Authors == nil || s.pull == nil || s.pull.State == "closed" || s.pull.Merged {
+		return nil
+	}
+	ps, sha := s.latestOnGitHub(s.current)
+	if ps != s.current || sha == "" || s.pull.Head.SHA != sha {
+		return nil
+	}
+	for _, a := range s.labels["Code-Review"].All {
+		if a.Value < 2 {
+			continue
+		}
+		// The message that cast it: their latest Code-Review vote.
+		var cast *gerrit.ChangeMessage
+		for i := range s.messages {
+			if msg := &s.messages[i]; sameAccount(a.AccountInfo, msg.Author) && votesCodeReview(msg.Message) {
+				cast = msg
+			}
+		}
+		if cast == nil || cast.RevisionNumber >= s.current || codeReviewVote(cast.Message) < 2 {
+			continue // on the current patch set it is postVote's
+		}
+		// Still theirs: Gerrit's tally has it, and their latest vote cast it.
+		if !c.ownMessage(*cast) || onBehalf(*cast) || s.ownChange(cast.Author) {
+			continue
+		}
+		key := "carried:" + cast.ID + ":" + sha
+		if m.byGerrit[key] != nil {
+			continue
+		}
+		p, err := c.posterFor(ctx, s, cast.Author.AccountID)
+		if err != nil {
+			return err
+		}
+		if p.api == nil {
+			continue // only as them
+		}
+		if slices.ContainsFunc(s.reviews, func(rv github.Review) bool {
+			return rv.User.ID == p.as.ID && (rv.State == "APPROVED" || rv.State == "CHANGES_REQUESTED" || rv.State == "DISMISSED")
+		}) || slices.ContainsFunc(s.pull.RequestedReviewers, func(u github.User) bool { return u.ID == p.as.ID }) {
+			continue
+		}
+		if c.DryRun {
+			c.Logger.Info("dry run: would approve on GitHub for a vote Gerrit carried over", "change", n, "pr", pr, "as", p.as.Login)
+			continue
+		}
+		body := fmt.Sprintf("In [Gerrit](%s), @%s's Code-Review +2 on patch set %d carried over to patch set %d.",
+			c.Gerrit.ChangeURL(c.Project, n), p.as.Login, cast.RevisionNumber, s.current)
+		out, err := p.api.CreateReview(ctx, pr, github.NewReview{CommitID: sha, Event: "APPROVE", Body: body})
+		var ae *github.APIError
+		if errors.As(err, &ae) && ae.Status >= 400 && ae.Status < 500 && ae.Status != http.StatusUnauthorized && ae.Status != http.StatusConflict &&
+			ae.Status != http.StatusTooManyRequests && ae.RetryAfter == 0 {
+			c.Logger.Info("GitHub refused approving for a vote Gerrit carried over", "change", n, "pr", pr, "github_login", p.as.Login, "err", err)
+			m.add(state.Comment{GerritID: key, Kind: kindRefused, Origin: "gerrit"})
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		m.add(state.Comment{GerritID: key, GitHubID: out.ID, Kind: kindReviewBody, Origin: "gerrit", As: p.as.ID})
+		c.Logger.Info("approved on GitHub for a vote Gerrit carried over", "change", n, "pr", pr, "review", out.ID, "as", p.as.Login)
+	}
 	return nil
 }
 

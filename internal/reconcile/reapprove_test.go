@@ -161,3 +161,80 @@ func TestGitHubOwnedReapprovalIsTheBridgesPost(t *testing.T) {
 		t.Errorf("the approval given again (%d) reads as alice's own review", id)
 	}
 }
+
+// carriedEnv: alice's Gerrit +2 on patch set 1, which Gerrit carried to
+// patch set 2, the PR's head: cast on a commit that was never the PR's
+// head (the PR made at patch set 2), it was never her GitHub approval
+// (team1868 #251), where GitHub owns the branches.
+func carriedEnv(t *testing.T) *commentsEnv {
+	e, _ := linkedEnv(t)
+	e.c.GitHubOwned = true
+	e.g.owner = gerrit.AccountInfo{AccountID: 9, Username: "olive"}
+	alice := gerrit.AccountInfo{AccountID: 1, Name: "Alice Trusted", Username: "alice"}
+	e.g.messages = []gerrit.ChangeMessage{{ID: "m1", Author: alice, Message: "Patch Set 1: Code-Review+2", RevisionNumber: 1}}
+	e.g.vote("alice", "Code-Review", 2)
+	return e
+}
+
+// A +2 Gerrit carried over is approved on GitHub, as its reviewer, on the
+// PR's head, once.
+func TestGitHubOwnedCarriedVoteIsApproved(t *testing.T) {
+	e := carriedEnv(t)
+	e.sync(t)
+	if got := approvals(e, "sha2"); got != 1 {
+		t.Fatalf("approvals of sha2 = %d; reviews %+v", got, e.h.reviews)
+	}
+	for _, rv := range e.h.reviews {
+		if rv.State == "APPROVED" && !strings.Contains(rv.Body, "patch set 1 carried over to patch set 2") {
+			t.Errorf("approval says %q, want the carry-over named", rv.Body)
+		}
+	}
+	e.settled(t)
+	if got := approvals(e, "sha2"); got != 1 {
+		t.Errorf("approved twice: %+v", e.h.reviews)
+	}
+}
+
+// Not a vote that is not the reviewer's own, nor theirs any more, nor of
+// their own change; not over a review of theirs or a pending request; not
+// on a commit that is not the PR's head.
+func TestGitHubOwnedCarriedVoteOnlyWhenTheirs(t *testing.T) {
+	for name, tweak := range map[string]func(e *commentsEnv){
+		"on their behalf": func(e *commentsEnv) {
+			e.g.messages[0].RealAuthor = &gerrit.AccountInfo{AccountID: 9, Username: "olive"}
+		},
+		"their own change": func(e *commentsEnv) { e.g.owner = gerrit.AccountInfo{AccountID: 1, Username: "alice"} },
+		"lowered":          func(e *commentsEnv) { e.g.vote("alice", "Code-Review", 1) },
+		"withdrawn": func(e *commentsEnv) {
+			e.g.messages = append(e.g.messages, gerrit.ChangeMessage{ID: "m2", Author: e.g.messages[0].Author,
+				Message: "Patch Set 2: -Code-Review", RevisionNumber: 2})
+		},
+		"not linked": func(e *commentsEnv) { e.c.Authors.(*fakeAuthors).linked = map[int]github.User{} },
+		"a review of theirs": func(e *commentsEnv) {
+			e.h.reviews = append(e.h.reviews, github.Review{ID: 77, User: aliceGH, State: "DISMISSED", CommitID: "sha1"})
+		},
+		"a pending request": func(e *commentsEnv) { e.h.requested = append(e.h.requested, aliceGH) },
+		"not the head":      func(e *commentsEnv) { e.h.head = "sha9" }, // pushed since
+		"Gerrit owns":       func(e *commentsEnv) { e.c.GitHubOwned = false },
+	} {
+		e := carriedEnv(t)
+		tweak(e)
+		e.sync(t)
+		for _, rv := range e.h.reviews {
+			if rv.State == "APPROVED" && rv.User == aliceGH {
+				t.Errorf("%s: approved (%+v)", name, rv)
+			}
+		}
+	}
+}
+
+// GitHub refusing the approval for good is asked once, not on every sync.
+func TestGitHubOwnedCarriedVoteRefusedIsAskedOnce(t *testing.T) {
+	e := carriedEnv(t)
+	e.h.refuseVote = &github.APIError{Status: 422, Message: "Can not approve your own pull request"}
+	e.sync(t)
+	e.sync(t)
+	if e.h.voteTries != 1 {
+		t.Errorf("asked GitHub %d times, want once", e.h.voteTries)
+	}
+}
